@@ -15,6 +15,11 @@
 
 ## Unreleased
 
+## v0.16.1
+
+- development の既存適用先は、通常の state scan / plan で `AGENTS.md` の原則10・§4.2.2・§4.2.4と、`docs/DEVELOPMENT_GUIDELINE.md` の §3.4 を確認する。AIからの承認案と費用・影響範囲による停止条件を取り込むときは、既存の固有ルールを残して手動統合し、`manual-merged` で確認済みの内容を受け入れる。state のない旧適用先は既存の再 adoption 手順を使う。
+- 切り戻しは、適用前に退避した対象文書・state・baseline・adoption 履歴を同じ時点へ戻してから再 scan する。
+
 ## v0.16.0
 
 - development の既存適用先は通常の state scan / plan で、初期構想のチェックリスト、`docs/WORK/0.1/deferred_items.md`、計画テンプレートと関連ガイド・skill を確認する。旧適用先で state がなければ、既存の再 adoption 手順を使用する。
