@@ -15,6 +15,10 @@
 
 ## Unreleased
 
+## v0.16.2
+
+- development の既存適用先は、通常の state scan / plan で `AGENTS.md` の §4.2.2・§4.2.4 と `docs/DEVELOPMENT_GUIDELINE.md` の §3.4 を確認する。固有の規則に「WBSの1タスクが終われば、承認済みの後続があっても停止できる」という記述があれば、該当箇所を依頼の成果・承認範囲に基づく停止条件に置き換える。費用、権限、本番操作、ユーザー受入などの固有条件を保持して `manual-merged` で受け入れる。state のない旧適用先と切り戻しは v0.16.1 と同じ経路を使う。
+
 ## v0.16.1
 
 - development の既存適用先は、通常の state scan / plan で `AGENTS.md` の原則10・§4.2.2・§4.2.4と、`docs/DEVELOPMENT_GUIDELINE.md` の §3.4 を確認する。AIからの承認案と費用・影響範囲による停止条件を取り込むときは、既存の固有ルールを残して手動統合し、`manual-merged` で確認済みの内容を受け入れる。state のない旧適用先は既存の再 adoption 手順を使う。
