@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -75,7 +76,34 @@ export function loadPolicy(target) {
   const policy = json(safePath(target, "docs/SECURITY_ASSURANCE.json"));
   if (policy.schemaVersion !== 1 || policy.providers?.codeAudit !== "cloudflare" || policy.providers?.dependencies !== "osv" || policy.mantis !== "explicit-request-only") fail("Unsupported security policy/providers.");
   for (const key of ["baselineMaxAgeHours", "dependencyMaxAgeHours", "maxSeconds", "maxAgentInvocations"]) if (!Number.isSafeInteger(policy[key]) || policy[key] < 1 || policy[key] > 100000) fail(`Invalid policy ${key}.`);
+  const stages = ["planning", "test", "real-data", "release"];
+  const requirements = policy.evidenceStages ?? [];
+  if (!Array.isArray(requirements)) fail("Invalid evidenceStages.");
+  const conflicts = [];
+  for (const [index, rule] of requirements.entries()) {
+    const available = stages.indexOf(rule?.availableAt), required = stages.indexOf(rule?.requiredAt);
+    if (available < 0 || required < 0) fail("Invalid evidence stage.");
+    if (available > required) conflicts.push(index + 1);
+  }
+  if (conflicts.length) fail(`Owner review required: circular evidence prerequisites at rows ${conflicts.join(", ")}.`);
   return policy;
+}
+function gitHead(target) {
+  // A copied source tree must not inherit an unrelated enclosing repository's HEAD.
+  if (!fs.existsSync(path.join(target, ".git"))) return null;
+  const run = spawnSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], {
+    cwd: target, encoding: "utf8", timeout: 5000, maxBuffer: 4096,
+    env: { PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+  });
+  const commit = run.stdout?.trim();
+  return run.status === 0 && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(commit) ? commit : null;
+}
+function sourceIdentity(target, source) {
+  return {
+    commit: gitHead(target),
+    files: digest(source.entries.map((entry) => entry.path)),
+    contents: digest(source.entries.map(({ path, hash }) => [path, hash])),
+  };
 }
 export function snapshot(target, scopes) {
   const entries = [];
@@ -179,6 +207,7 @@ export function createPlan({ target, surface, trigger, scopes = ["."], outputRoo
   const plan = {
     schemaVersion: 1, kind: "security-plan", id: crypto.randomUUID(), createdAt: now.toISOString(),
     target, surface, trigger, scopes, outputRoot, network, policy, policyDigest: digest(policy), sourceFingerprint: source.fingerprint,
+    sourceIdentity: sourceIdentity(target, source),
     inputs: [...new Set(dependencies)].sort(), inputHashes: Object.fromEntries(dependencies.map((file) => [file, digest(readFile(safePath(target, file)))])),
     providers: Object.fromEntries(Object.keys(ROLES).map((id) => [id, { lock: locks[id], state: installed(target, surface, locks[id]), profile: ROLES[id].profile }])),
     capabilities, database: databaseRoot ? { ...databaseSnapshot(databaseRoot), acquiredAt: databaseAt } : null, required: ["cloudflare", "osv"], optional: [],
@@ -186,31 +215,55 @@ export function createPlan({ target, surface, trigger, scopes = ["."], outputRoo
   };
   return seal(plan);
 }
+export function preflight(plan) {
+  validatePlan(plan);
+  const { independentAgents, skillRecognized, sandbox } = plan.capabilities;
+  return seal({
+    kind: "source-preflight-v1", sourceIdentity: plan.sourceIdentity ?? null,
+    scopes: plan.scopes, excludedSegments: [...OMIT], excludedSkills: [".agents/skills/security-audit", ".claude/skills/security-audit"],
+    method: "sha256-canonical-sorted-path-mode-sha256-v1", sourceFingerprint: plan.sourceFingerprint,
+    targetDigest: digest(plan.target), toolVersion: plan.providers.cloudflare.lock?.version ?? null,
+    independentAgents: independentAgents === true, skillRecognized: skillRecognized === true, sandbox: sandbox === true,
+    maxSeconds: plan.policy.maxSeconds, maxAgentInvocations: plan.policy.maxAgentInvocations,
+  });
+}
 export function validatePlan(plan, approval, now = new Date(), verifyDatabase = true) {
   checkSeal(plan);
   if (plan.schemaVersion !== 1 || plan.kind !== "security-plan" || !Object.keys(ROLES).every((key) => plan.required.includes(key)) || plan.required.length !== 2 || plan.optional.length) fail("Unsupported plan.");
   if (approval !== undefined && approval !== plan.integrity) fail("Pass the exact reviewed plan digest with --approve-plan after authorization.");
   const age = now.getTime() - Date.parse(plan.createdAt);
   if (!Number.isFinite(age) || age < -60000 || (approval !== undefined && age > 24 * 3600000)) fail("Expired plan; regenerate and review.");
-  if (digest(loadPolicy(plan.target)) !== plan.policyDigest || snapshot(plan.target, plan.scopes).fingerprint !== plan.sourceFingerprint) fail("Stale source/policy; regenerate the plan.");
+  const source = snapshot(plan.target, plan.scopes);
+  if (digest(loadPolicy(plan.target)) !== plan.policyDigest || source.fingerprint !== plan.sourceFingerprint ||
+      (plan.sourceIdentity && digest(sourceIdentity(plan.target, source)) !== digest(plan.sourceIdentity))) fail("Stale source/policy; regenerate the plan.");
   if (verifyDatabase && plan.database && databaseSnapshot(plan.database.root).fingerprint !== plan.database.fingerprint) fail("Stale offline database; regenerate the plan.");
   for (const id of Object.keys(ROLES)) if (digest(providerLock(plan.target, plan.surface, id)) !== digest(plan.providers[id].lock)) fail("Stale provider adapter.");
   return plan;
 }
 export function requireApproval(plan, approval) { if (!approval) fail("Human authorization is required; preview the plan first."); return validatePlan(plan, approval); }
 export function elapsedHours(date, now) { const age = (now.getTime() - Date.parse(date)) / 3600000; if (!Number.isFinite(age) || age < -1 / 60) return Infinity; return Math.max(0, age); }
-export function evaluate(plan, runs, now = new Date(), decisions = []) {
+export function evaluate(plan, runs, now = new Date(), decisions = [], receipt) {
   validatePlan(plan, undefined, now);
   const blocked = [], review = [];
+  let cloudflareStatus = "not_submitted";
+  if (receipt !== undefined) {
+    checkSeal(receipt);
+    if (runs.cloudflare || receipt.kind !== "cloudflare-rejection" || receipt.planDigest !== plan.integrity ||
+        !["invalid_format", "plan_mismatch", "verification_failed"].includes(receipt.status)) fail("Invalid or conflicting Cloudflare receipt.");
+    cloudflareStatus = receipt.status;
+  }
   if (plan.trigger === "release" && (plan.scopes.length !== 1 || plan.scopes[0] !== ".")) blocked.push("Release requires a full-target baseline; a scoped audit alone cannot pass this gate.");
   for (const id of Object.keys(ROLES)) {
     const result = runs[id];
+    if (id === "cloudflare" && receipt) { blocked.push("cloudflare: " + cloudflareStatus); continue; }
+    if (id === "cloudflare" && result) cloudflareStatus = "invalid_result";
     if (!result) { blocked.push(`${id}: not_run`); continue; }
     try { checkSeal(result); } catch { blocked.push(`${id}: invalid result`); continue; }
     if (result.kind !== "security-result" || result.schemaVersion !== 1 || result.provider !== id || result.planDigest !== plan.integrity || result.sourceFingerprint !== plan.sourceFingerprint || result.state !== "complete") { blocked.push(`${id}: incomplete or mismatched result`); continue; }
     const maxAge = id === "osv" ? plan.policy.dependencyMaxAgeHours : plan.policy.baselineMaxAgeHours;
     if (elapsedHours(result.completedAt, now) > maxAge || (id === "osv" && elapsedHours(result.databaseAt, now) > maxAge)) blocked.push(`${id}: stale evidence`);
     if (!Array.isArray(result.findings) || !result.evidence?.length) { blocked.push(`${id}: missing evidence`); continue; }
+    if (id === "cloudflare") cloudflareStatus = result.coverageGaps?.length || result.findings.some((item) => item.verdict === "needs_validation") ? "pending_validation" : "accepted";
     for (const evidence of result.evidence) {
       try { if (!inside(plan.outputRoot, evidence.path) || digest(readFile(safePath(plan.outputRoot, path.relative(plan.outputRoot, evidence.path).split(path.sep).join("/")))) !== evidence.digest) blocked.push(`${id}: changed evidence`); }
       catch { blocked.push(`${id}: unavailable evidence`); }
@@ -226,7 +279,7 @@ export function evaluate(plan, runs, now = new Date(), decisions = []) {
     if (result.coverageGaps?.length) blocked.push(`${id}: incomplete coverage`);
   }
   if (!plan.policy.owner?.trim()) review.push("Configure and review the project security owner.");
-  return { schemaVersion: 1, state: blocked.length ? "BLOCKED" : review.length ? "REVIEW_REQUIRED" : "READY", blocked, review, planDigest: plan.integrity, note: "Evidence validation is not proof of the reviewer identity, absence of vulnerabilities, or approval to publish." };
+  return { schemaVersion: 1, cloudflareStatus, state: blocked.length ? "BLOCKED" : review.length ? "REVIEW_REQUIRED" : "READY", blocked, review, planDigest: plan.integrity, note: "Evidence validation is not proof of the reviewer identity, absence of vulnerabilities, or approval to publish." };
 }
 export function acceptFindings(plan, provider, result, ids, reason, expiresAt, approval, mitigation) {
   requireApproval(plan, approval); checkSeal(result);
@@ -239,6 +292,25 @@ export function acceptFindings(plan, provider, result, ids, reason, expiresAt, a
 }
 export function reuseResult(plan, previousPlan, result, approval) {
   requireApproval(plan, approval); validatePlan(previousPlan, undefined, new Date(), result.provider !== "cloudflare"); checkSeal(result);
-  if (result.planDigest !== previousPlan.integrity || plan.sourceFingerprint !== previousPlan.sourceFingerprint || plan.policyDigest !== previousPlan.policyDigest || digest(plan.scopes) !== digest(previousPlan.scopes) || digest(plan.providers[result.provider]?.lock) !== digest(previousPlan.providers[result.provider]?.lock) || plan.outputRoot !== previousPlan.outputRoot) fail("Prior evidence is not compatible with this plan.");
+  if (result.kind !== "security-result" || result.schemaVersion !== 1 || result.state !== "complete" ||
+      !plan.required.includes(result.provider) || result.sourceFingerprint !== previousPlan.sourceFingerprint ||
+      plan.target !== previousPlan.target || result.planDigest !== previousPlan.integrity || plan.sourceFingerprint !== previousPlan.sourceFingerprint || plan.policyDigest !== previousPlan.policyDigest || digest(plan.scopes) !== digest(previousPlan.scopes) || digest(plan.providers[result.provider]?.lock) !== digest(previousPlan.providers[result.provider]?.lock) || plan.outputRoot !== previousPlan.outputRoot) fail("Prior evidence is not compatible with this plan.");
+  if (result.provider === "cloudflare" && result.crossEnvironment &&
+      (!plan.sourceIdentity?.commit || plan.sourceIdentity.commit !== result.crossEnvironment.commit)) fail("Cross-environment commit mismatch.");
+  if (result.provider === "osv") {
+    const now = new Date(), maxAge = plan.policy.dependencyMaxAgeHours;
+    const fresh = (date) => typeof date === "string" && /^\d{4}-\d{2}-\d{2}T/u.test(date) && elapsedHours(date, now) <= maxAge;
+    const validInputs = (candidate) => Array.isArray(candidate.inputs) && candidate.inputs.length > 0 &&
+      candidate.inputs.every((file) => candidate.inputHashes?.[file] === digest(readFile(safePath(candidate.target, file))));
+    // Older rebindings did not verify the original scan conditions.
+    if ((result.reusedFromPlan && result.osvReuseVersion !== 1) || !validInputs(plan) || !validInputs(previousPlan) || digest(plan.inputs) !== digest(previousPlan.inputs) ||
+        digest(plan.inputHashes) !== digest(previousPlan.inputHashes) || !["online", "offline"].includes(plan.network) ||
+        plan.network !== previousPlan.network || !fresh(result.completedAt) || !fresh(result.databaseAt) ||
+        (plan.network === "offline" && (!plan.database?.fingerprint || plan.database.fingerprint !== previousPlan.database?.fingerprint ||
+          plan.database.acquiredAt !== result.databaseAt || previousPlan.database.acquiredAt !== result.databaseAt))) {
+      fail("OSV inputs, network or database evidence differ, are unknown or stale. Run OSV again.");
+    }
+    return seal({ ...result, osvReuseVersion: 1, planDigest: plan.integrity, reusedFromPlan: previousPlan.integrity });
+  }
   return seal({ ...result, planDigest: plan.integrity, reusedFromPlan: previousPlan.integrity });
 }

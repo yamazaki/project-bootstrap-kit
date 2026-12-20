@@ -24,3 +24,9 @@ runtime tool・raw report・DBはbootstrap baselineに含めない。adapterとp
 配布手順の正本は`security-gate/references/execution-environments.md`。これはagentによる提案・preflight・引継ぎの契約で、Cloudの自動作成APIや汎用runnerを追加するものではない。plan/result/policyのschemaは変更しない。Cloud設定・built-in sandbox・capability booleanだけでは対象の隔離を証明できず、対象へのOS制限と自己診断を必要とする。Claude実機の動的確認は未受入と明示し、Codexでの固定fixture成功を他環境へ一般化しない。
 
 引継ぎではsource path/mode/hash一覧、scope、候補、provider、承認、予算、実行先の制限と結果を結び付ける。移動先で必要に応じて再planし、元planとの対応を記録する。生の動的結果は完全監査reportの代わりに取込まず、担当監査へ戻して現行のfull workflowと両validatorを満たす。条件不足は`needs_validation`を保持し、既定sandboxや組織の制限を緩めて解決しない。
+
+## 別環境からの受領と再利用
+
+事前照合は preflight で相対範囲、除外、内容識別、対象位置の digest、固定版、能力、予算に限定する。別環境での静的監査では、監査側の source-identity.json と原本の source_identity_digest、target、source_ref、scope_paths を照合する。両側の Git HEAD・対象相対パス集合・各ファイルの内容が一致すれば絶対位置・権限・scope 順序の差を許容し、順序差を結果に残す。範囲の追加・欠落、動的実行、同一性不明には適用しない。承認・固定版確認後に不受理となった報告は計画別の cloudflare-rejection として追記保存し、実行申告・両 validator・不一致理由を分ける。gate は明示された同一計画の診断と受理結果を排他に扱い、未提出・診断のみ・検証待ちは BLOCKED とする。原本を修正して整合させない。
+
+方針の evidenceStages は planning、test、real-data、release の順で availableAt が requiredAt より後の条件を計画時に差し戻す。承認は各操作で独立。OSV 再利用時は新旧の入力一覧・実内容、通信方式、offline DB 内容・取得日時、結果と DB の鮮度を確認し、不明時は再検査する。再利用で日時を変更しない。

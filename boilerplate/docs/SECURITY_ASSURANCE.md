@@ -2,6 +2,23 @@
 
 コード監査はCloudflare security-audit-skill、依存関係の既知脆弱性はOSV-Scannerで確認する。Mantisは利用者が明示的に選んだ追加調査に限り、通常の処理では導入を促さない。報告窓口を示すSECURITY.mdとは役割が異なる。
 
+## 別環境でのソース監査
+
+計画側と監査側の Git コミット、対象ファイルの相対パス一覧、各ファイルの内容を照合する。静的監査では、この3点が一致すれば絶対パスが異なっても受理できる。監査開始時に security-gate の preflight で照合記録を作り、原本にひもづける。実行権限や OS 固有の動作を確認する場合は、その環境での検証記録を別に扱う。
+
+## 試験前に証拠の取得時期を確認する
+
+責任者と各条件を棚卸しし、最初に取得できる段階と、証拠が必要になる段階を SECURITY_ASSURANCE.json の任意の `evidenceStages` に登録する。順序は planning（計画時）、test（試験中）、real-data（実データ利用中）、release（公開時）。試験を開始する条件は planning、試験結果を公開前に確認する条件は release とする。各段階での条件確認と、試験・実データ利用・公開の承認を個別に記録する。
+
+```json
+"evidenceStages": [
+  { "condition": "合成データの準備", "availableAt": "planning", "requiredAt": "planning" },
+  { "condition": "試験の実施記録", "availableAt": "test", "requiredAt": "release" }
+]
+```
+
+2件目を planning で必須にすると、計画作成時に2番目の条件を報告して停止する。責任者が証拠の取得方法や試験範囲、判定時期を見直す。未登録の条件や同一段階内の順序は自動判定できない。矛盾の解消や READY で検査の免除・承認を自動付与しない。
+
 ## 実施時期
 
 | 時期 | 確認 |

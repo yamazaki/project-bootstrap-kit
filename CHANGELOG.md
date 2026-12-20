@@ -4,6 +4,12 @@
 
 ### Distribution
 
+## v0.17.0 - 2026-12-20
+
+### Distribution
+
+- security-gate に Git コミット・対象ファイル・内容が一致する別環境での静的監査の受入、事前照合、Cloudflare 不受理記録、証拠の取得時期の確認を追加。OSV の再利用で入力・通信方式・DB と鮮度を照合する。
+
 ## v0.16.2 - 2026-12-05
 
 ### Distribution

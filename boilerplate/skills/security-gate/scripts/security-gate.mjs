@@ -2,18 +2,19 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { acceptFindings, createPlan, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
+import { acceptFindings, createPlan, preflight, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
 import { installProvider } from "./install.mjs";
 import { importCloudflare, importOsv, noDependencies, runOsv } from "./providers.mjs";
 
 export async function main(argv) {
   if (!argv.length || ["help", "--help"].includes(argv[0])) {
-    console.log("Commands: plan, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
+    console.log("Commands: plan, preflight, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
     return;
   }
   const command = argv.shift(); const args = {}; const repeated = new Set(["scope", "input", "finding"]);
   const options = {
     plan: ["target", "ai-surface", "trigger", "output-root", "network", "scope", "input", "capabilities", "database-root", "database-at"],
+    preflight: ["plan"],
     install: ["plan", "approve-plan", "provider"],
     "run-osv": ["plan", "approve-plan", "database-root", "database-at"],
     "import-osv": ["plan", "approve-plan", "report"],
@@ -21,7 +22,7 @@ export async function main(argv) {
     "no-dependencies": ["plan", "approve-plan", "reason"],
     "accept-findings": ["plan", "approve-plan", "provider", "result", "finding", "reason", "expires", "mitigation"],
     reuse: ["plan", "approve-plan", "previous-plan", "result"],
-    gate: ["plan", "cloudflare-result", "osv-result", "decisions"],
+    gate: ["plan", "cloudflare-receipt", "cloudflare-result", "osv-result", "decisions"],
   };
   if (!options[command]) fail("Unknown security command; use --help.");
   const allowed = new Set([...options[command], "save"]);
@@ -34,7 +35,8 @@ export async function main(argv) {
   if (command === "plan") value = createPlan({ target: args.target, surface: args["ai-surface"], trigger: args.trigger, scopes: args.scope, outputRoot: args["output-root"], network: args.network, inputs: args.input, capabilities: args.capabilities ? json(path.resolve(args.capabilities)) : {}, databaseRoot: args["database-root"], databaseAt: args["database-at"] });
   else {
     const plan = json(path.resolve(args.plan ?? "")); const approval = args["approve-plan"];
-    if (command === "install") value = await installProvider(plan, args.provider, approval);
+    if (command === "preflight") value = preflight(plan);
+    else if (command === "install") value = await installProvider(plan, args.provider, approval);
     else if (command === "run-osv") value = runOsv(plan, approval, { databaseRoot: args["database-root"], databaseAt: args["database-at"] });
     else if (command === "import-osv") value = importOsv(plan, args.report, approval);
     else if (command === "import-cloudflare") value = importCloudflare(plan, args.report, approval);
@@ -47,9 +49,9 @@ export async function main(argv) {
         ? savedOsv.result ?? savedOsv
         : savedOsv;
       const cloudflare = args["cloudflare-result"] ? json(path.resolve(args["cloudflare-result"])) : undefined;
-      value = evaluate(plan, { cloudflare, osv }, new Date(), args.decisions ? json(path.resolve(args.decisions)) : []);
+      value = evaluate(plan, { cloudflare, osv }, new Date(), args.decisions ? json(path.resolve(args.decisions)) : [], args["cloudflare-receipt"] ? json(path.resolve(args["cloudflare-receipt"])) : undefined);
     }
-    else fail("Commands: plan, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
+    else fail("Commands: plan, preflight, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
   }
   if (args.save) {
     const destination = path.resolve(args.save); const parent = fs.realpathSync(path.dirname(destination));

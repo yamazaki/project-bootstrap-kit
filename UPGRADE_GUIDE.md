@@ -4,6 +4,10 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.17.0 監査証跡の照合
+
+development の state 管理先は通常の scan / plan で SECURITY_ASSURANCE.md と各 surface の security-gate 一式を確認し、ローカル編集を統合して apply 後に再 scan する。state なしの既導入先は同じ範囲を手動比較する。既存の owner・期限を維持し、必要な証拠の段階を JSON に追記する。profile の再導入は不要。更新後は計画を再生成し、照合できない旧証跡は再検査する。別環境の静的監査では両側の gate を更新し、監査開始時に source-identity.json を原本とひもづける。旧報告の値を変更しない。戻す場合は更新前の文書・skill・state を一緒に復元し、計画を作り直す。
+
 ## 基本方針
 
 - 新規プロジェクトへの適用は `init-project.mjs` を使う

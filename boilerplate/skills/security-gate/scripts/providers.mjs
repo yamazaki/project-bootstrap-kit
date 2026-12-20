@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { digest, fail, installed, installGroups, inside, json, mkdirSafe, readFile, relative, requireApproval, safePath, seal, snapshot, validatePlan, writeExclusive } from "./security-lib.mjs";
+import { checkSeal, digest, fail, installed, installGroups, inside, json, mkdirSafe, readFile, relative, requireApproval, safePath, seal, snapshot, validatePlan, writeExclusive } from "./security-lib.mjs";
 
 function resultBase(plan, provider, evidence, state = "complete") {
   return { schemaVersion: 1, kind: "security-result", provider, planDigest: plan.integrity, sourceFingerprint: plan.sourceFingerprint, completedAt: new Date().toISOString(), state, findings: [], coverageGaps: [], evidence };
@@ -93,31 +93,108 @@ export function runOsv(plan, approval, { databaseRoot, databaseAt } = {}) {
   if (execution.error || execution.signal) fail("OSV was interrupted or failed. Private artifacts were retained; regenerate/retry safely.");
   return { directory, result: importOsv(plan, directory, approval) };
 }
+// The remote plan is private. Its preflight is bound to the original run metadata.
+function compareRemoteSource(plan, metadata, remote, reasons) {
+  if (metadata.target_execution_performed !== false) reasons.push("source_only_required");
+  try { checkSeal(remote); } catch { reasons.push("missing_or_invalid_preflight"); return; }
+  if (typeof metadata.target !== "string" || !path.isAbsolute(metadata.target) ||
+      !Array.isArray(metadata.scope_paths) || !/^[0-9a-f]{64}$/u.test(metadata.source_ref) ||
+      remote.kind !== "source-preflight-v1" || remote.integrity !== metadata.source_identity_digest ||
+      remote.targetDigest !== digest(metadata.target) || remote.sourceFingerprint !== metadata.source_ref ||
+      !Array.isArray(remote.scopes) || digest(remote.scopes) !== digest(metadata.scope_paths)) reasons.push("preflight_report_mismatch");
+  if (remote.toolVersion !== plan.providers.cloudflare.lock.version) reasons.push("tool_version_mismatch");
+  if (remote.independentAgents !== true || remote.skillRecognized !== true) reasons.push("remote_capability_mismatch");
+  for (const key of ["commit", "files", "contents"]) {
+    if (!plan.sourceIdentity?.[key] || plan.sourceIdentity[key] !== remote.sourceIdentity?.[key]) reasons.push(key + "_mismatch");
+  }
+}
+
 export function importCloudflare(plan, dir, approval) {
   requireApproval(plan, approval);
   const lock = plan.providers.cloudflare.lock;
   if (!lock || installed(plan.target, plan.surface, lock) !== "ready") fail("Cloudflare skill is not installed and verified.");
-  const root = privateDirectory(plan, dir);
-  const names = ["run-metadata.json", "architecture.md", "coverage-ledger.json", "findings.json", "REPORT.md", "FINDINGS-DETAIL.md", "NEEDS-VALIDATION.md"];
-  const retained = evidence(root, names);
-  const metadata = json(safePath(root, "run-metadata.json"));
-  if (metadata.run_status !== "complete" || metadata.source_ref !== plan.sourceFingerprint || path.resolve(metadata.target ?? "") !== plan.target || !["standard", "deep"].includes(metadata.profile) || digest(metadata.scope_paths) !== digest(plan.scopes)) fail("Cloudflare run is incomplete, partial, or does not match target/source/scope.");
-  const completion = typeof metadata.completed_at === "string" && /^\d{4}-\d{2}-\d{2}T/u.test(metadata.completed_at) ? Date.parse(metadata.completed_at) : NaN;
-  if (!Number.isFinite(completion) || completion > Date.now() + 60000) fail("Cloudflare completed_at must record the actual audit completion time, not the import time.");
-  if (!Number.isSafeInteger(metadata.budget) || metadata.budget < 1 || metadata.budget > plan.policy.maxAgentInvocations || !Number.isSafeInteger(metadata.agent_invocations) || metadata.agent_invocations < 1 || metadata.agent_invocations > metadata.budget || !Number.isFinite(metadata.duration_seconds) || metadata.duration_seconds < 0 || metadata.duration_seconds > plan.policy.maxSeconds) fail("Cloudflare budget/count/duration is missing or exceeds the approved plan.");
-  if (!plan.capabilities.independentAgents || !plan.capabilities.skillRecognized) fail("Record verified skill recognition and independent-agent capability before a full audit.");
-  if (metadata.execution_policy !== "sandboxed-source-and-local-only" || (metadata.target_execution_performed !== false && !plan.capabilities.sandbox)) fail("A source-only declaration or verified sandbox capability is required.");
-  const skillRoot = installGroups(plan.target, plan.surface, lock)[0].destination;
-  for (const [validator, input] of [["validate-findings.cjs", "findings.json"], ["validate-coverage-ledger.cjs", "coverage-ledger.json"]]) {
-    const run = spawnSync(process.execPath, [safePath(skillRoot, validator), safePath(root, input)], { cwd: root, env: {}, encoding: "utf8", timeout: 30000, maxBuffer: 1024 * 1024 });
-    if (run.status !== 0) fail(`Cloudflare ${validator} rejected the raw report.`);
+  const receipt = {
+    kind: "cloudflare-rejection", schemaVersion: 1, planDigest: plan.integrity,
+    execution: "unknown", validators: { findings: "not_checked", coverage: "not_checked" },
+    reasons: [], receivedAt: new Date().toISOString(),
+  };
+  function reject(status) {
+    const name = `cloudflare-rejection-${crypto.randomUUID()}.json`;
+    const record = seal({ ...receipt, status });
+    writeExclusive(plan.outputRoot, name, record);
+    fail(`Cloudflare ${status}: ${receipt.reasons.join(", ")}. Receipt: ${name}`);
   }
-  const raw = json(safePath(root, "findings.json"));
-  const ledger = json(safePath(root, "coverage-ledger.json"));
-  if (!Array.isArray(raw) || !Array.isArray(ledger) || !ledger.some((unit) => ["covered", "candidate"].includes(unit.status))) fail("Empty coverage is not a completed audit.");
+  let root;
+  try { root = privateDirectory(plan, dir); } catch { receipt.reasons.push("report_unavailable"); reject("verification_failed"); }
+  const names = ["run-metadata.json", "architecture.md", "coverage-ledger.json", "findings.json", "REPORT.md", "FINDINGS-DETAIL.md", "NEEDS-VALIDATION.md"];
+  const retained = [];
+  for (const name of names) {
+    try { retained.push(...evidence(root, [name])); } catch { receipt.reasons.push("missing_or_unsafe_" + name); }
+  }
+  const read = (name) => {
+    try { return json(safePath(root, name)); } catch { return null; }
+  };
+  const metadata = read("run-metadata.json");
+  const portable = metadata?.source_identity_digest !== undefined;
+  if (portable) {
+    names.push("source-identity.json");
+    try { retained.push(...evidence(root, ["source-identity.json"])); }
+    catch { receipt.reasons.push("missing_or_unsafe_source_identity"); }
+  }
+  receipt.reportDigest = digest(retained.map((item) => item.digest));
+  const skillRoot = installGroups(plan.target, plan.surface, lock)[0].destination;
+  for (const [key, validator, input] of [["findings", "validate-findings.cjs", "findings.json"], ["coverage", "validate-coverage-ledger.cjs", "coverage-ledger.json"]]) {
+    if (!retained.some((item) => item.path === path.join(root, input))) continue;
+    const run = spawnSync(process.execPath, [safePath(skillRoot, validator), safePath(root, input)], { cwd: root, env: {}, encoding: "utf8", timeout: 30000, maxBuffer: 1024 * 1024 });
+    receipt.validators[key] = run.status === 0 ? "passed" : run.status === null ? "error" : "failed";
+    if (run.status !== 0) receipt.reasons.push(key + "_validator_" + receipt.validators[key]);
+  }
+  const raw = read("findings.json"), ledger = read("coverage-ledger.json");
+  const reasons = receipt.reasons;
+  if (!Array.isArray(raw) || !Array.isArray(ledger) || !ledger.some((unit) => ["covered", "candidate"].includes(unit?.status))) reasons.push("invalid_findings_or_empty_coverage");
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+    reasons.push("invalid_metadata");
+    reject("invalid_format");
+  }
+  const completion = typeof metadata.completed_at === "string" && /^\d{4}-\d{2}-\d{2}T/u.test(metadata.completed_at) ? Date.parse(metadata.completed_at) : NaN;
+  if (!Number.isFinite(completion) || completion > Date.now() + 60000) reasons.push("invalid completion time");
+  const scopes = metadata.scope_paths;
+  const validScopes = Array.isArray(scopes) && scopes.every((scope) => typeof scope === "string");
+  if (!validScopes) reasons.push("invalid_scope");
+  if (typeof metadata.target !== "string" || typeof metadata.source_ref !== "string") reasons.push("invalid_identity");
+  const invalid = reasons.length > 0;
+  receipt.execution = metadata.run_status === "complete" ? "reported_complete" : "incomplete_or_unknown";
+  if (metadata.run_status !== "complete") reasons.push("incomplete_run");
+  if (portable) {
+    compareRemoteSource(plan, metadata, read("source-identity.json"), reasons);
+  } else {
+    if (metadata.target !== plan.target) reasons.push("target_mismatch", "source_identity_required");
+    if (metadata.source_ref !== plan.sourceFingerprint) reasons.push("source_ref_mismatch");
+  }
+  if (!["standard", "deep"].includes(metadata.profile)) reasons.push("profile_mismatch");
+  const orderOnly = validScopes && digest(scopes) !== digest(plan.scopes) && digest([...scopes].sort()) === digest([...plan.scopes].sort());
+  if (!(portable && orderOnly) && validScopes && digest(scopes) !== digest(plan.scopes)) {
+    const expected = new Set(plan.scopes), received = new Set(scopes);
+    if (plan.scopes.some((scope) => !received.has(scope))) reasons.push("scope_missing");
+    if (scopes.some((scope) => !expected.has(scope))) reasons.push("scope_extra");
+    reasons.push(orderOnly ? "scope_order_only" : "scope_membership_mismatch");
+  }
+  if (!Number.isSafeInteger(metadata.budget) || metadata.budget < 1 || metadata.budget > plan.policy.maxAgentInvocations || !Number.isSafeInteger(metadata.agent_invocations) || metadata.agent_invocations < 1 || metadata.agent_invocations > metadata.budget || !Number.isFinite(metadata.duration_seconds) || metadata.duration_seconds < 0 || metadata.duration_seconds > plan.policy.maxSeconds) reasons.push("budget_count_or_duration");
+  if (plan.capabilities.independentAgents !== true) reasons.push("independent_agent_capability");
+  if (plan.capabilities.skillRecognized !== true) reasons.push("skill_recognition_capability");
+  if (metadata.execution_policy !== "sandboxed-source-and-local-only") reasons.push("execution_policy");
+  if (metadata.target_execution_performed !== false && plan.capabilities.sandbox !== true) reasons.push("sandbox_capability");
+  if (invalid) reject(Object.values(receipt.validators).includes("error") ? "verification_failed" : "invalid_format");
+  if (reasons.length) reject("plan_mismatch");
+  try {
+    if (digest(evidence(root, names)) !== digest(retained)) reasons.push("changed_report");
+    validatePlan(plan);
+  } catch { reasons.push("report_or_plan_unavailable"); }
+  if (reasons.length) reject("verification_failed");
   const fingerprints = new Set(raw.map((item) => item.fingerprint));
   const gaps = ledger.filter((unit) => !["covered", "candidate", "not_applicable", "out_of_scope"].includes(unit.status) || (unit.status === "candidate" && unit.result_fingerprints?.some((id) => !fingerprints.has(id))));
   const findings = raw.map((item) => ({ id: item.fingerprint, verdict: item.verdict, severity: item.verdict === "confirmed" ? item.severity.overall_severity : null }));
-  validatePlan(plan);
-  return seal({ ...resultBase(plan, "cloudflare", retained), completedAt: metadata.completed_at, findings, coverageGaps: gaps.map((unit) => unit.coverage_id), profile: metadata.profile });
+  return seal({ ...resultBase(plan, "cloudflare", retained),
+    ...(portable ? { crossEnvironment: { commit: plan.sourceIdentity.commit, scopeOrderChanged: orderOnly } } : {}),
+    execution: receipt.execution, validators: receipt.validators, completedAt: metadata.completed_at, findings, coverageGaps: gaps.map((unit) => unit.coverage_id), profile: metadata.profile });
 }
