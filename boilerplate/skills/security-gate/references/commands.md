@@ -51,3 +51,27 @@ node <skill>/scripts/security-gate.mjs gate --plan <private-plan.json> --cloudfl
 Choose exactly one receipt or accepted result for the plan. No automatic lookup occurs. Without either, cloudflareStatus is not_submitted. invalid_format, verification_failed and plan_mismatch block the gate even if execution was reported complete. Check all reasons, preserve originals and request corrected evidence from a new aligned run. On success, use --cloudflare-result as usual. pending_validation blocks on remaining coverage or validation work. accepted describes import only. Check the final gate separately for age, evidence integrity, findings and OSV.
 
 OSV reuse requires the same target, nonempty input list and current hashes, network mode, fresh completion and DB dates, and matching offline DB content and acquisition time. Run a fresh check on unknown or changed inputs. Repeat the owner applicability review for zero inputs.
+
+## Coverage exclusions
+
+Before planning, set optional string arrays `requiredCoverageIds` and `outOfScopeIds` in docs/SECURITY_ASSURANCE.json using exact coverage_id values. Use disjoint sets. For example, a scoped change audit may explicitly exclude a separate component. A full audit with an unexpected out_of_scope row needs review. A scoped release still fails the full-baseline requirement.
+
+Compare coverage.total with the original ledger. covered, candidate, out_of_scope, not_applicable and other are separate counts. coverageGaps is a separate blocking check. An all-excluded report still fails import. A validated rejection ledger can supply diagnostic counts only. A null breakdown means unknown. Reimport legacy originals against a valid matching plan or repeat the audit. Do not edit old evidence.
+
+For each exclusion review the original unresolved entries. In the private array for `gate --decisions <file>`, include one owner record per unit alongside any finding decisions. Substitute actual values locally. Keep the file under restricted access outside the repository.
+
+```json
+[{
+  "kind": "coverage",
+  "planDigest": "<plan integrity>",
+  "resultDigest": "<Cloudflare result integrity>",
+  "coverageId": "<original coverage_id>",
+  "disposition": "outside_plan",
+  "owner": "<exact policy owner>",
+  "reason": "<specific scope or applicability evidence>",
+  "boundaryPending": false,
+  "expiresAt": "<future ISO timestamp within the audit lifetime>"
+}]
+```
+
+Use outside_plan only for out_of_scope IDs listed in the plan policy. Use not_applicable only for a corresponding unit with an evidenced unmet condition. Record required or set boundaryPending to true for an unverified required boundary. These block even with conflicting approvals. Missing, expired or ambiguous decisions require review. Set expiry no later than completedAt plus baselineMaxAgeHours. Reuse checks the ledger digest and counts, then requires fresh decisions for the new plan and result. Never transfer decisions automatically or include individual reasons in shared diagnostics.

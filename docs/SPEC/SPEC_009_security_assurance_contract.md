@@ -30,3 +30,7 @@ runtime tool・raw report・DBはbootstrap baselineに含めない。adapterとp
 事前照合は preflight で相対範囲、除外、内容識別、対象位置の digest、固定版、能力、予算に限定する。別環境での静的監査では、監査側の source-identity.json と原本の source_identity_digest、target、source_ref、scope_paths を照合する。両側の Git HEAD・対象相対パス集合・各ファイルの内容が一致すれば絶対位置・権限・scope 順序の差を許容し、順序差を結果に残す。範囲の追加・欠落、動的実行、同一性不明には適用しない。承認・固定版確認後に不受理となった報告は計画別の cloudflare-rejection として追記保存し、実行申告・両 validator・不一致理由を分ける。gate は明示された同一計画の診断と受理結果を排他に扱い、未提出・診断のみ・検証待ちは BLOCKED とする。原本を修正して整合させない。
 
 方針の evidenceStages は planning、test、real-data、release の順で availableAt が requiredAt より後の条件を計画時に差し戻す。承認は各操作で独立。OSV 再利用時は新旧の入力一覧・実内容、通信方式、offline DB 内容・取得日時、結果と DB の鮮度を確認し、不明時は再検査する。再利用で日時を変更しない。
+
+## 監査単位と除外判断
+
+Cloudflare 取込時に原本台帳の covered、candidate、out_of_scope、not_applicable、その他を別集計する。全件除外は受理不可。計画の requiredCoverageIds が未確認、または責任者が必須・境界未確認と判断した場合は BLOCKED。対象外には outOfScopeIds との一致、非該当には適用条件の確認が必要。両方とも owner・理由・期限・単位 ID を計画と結果の digest に束縛し、情報不足は REVIEW_REQUIRED とする。既存の停止条件を維持する。個別判断は非公開の decisions に置く。再利用時に元台帳の digest と集計を再検証し、判断は引き継がない。旧結果の内訳は null とし、再取込まで再利用しない。

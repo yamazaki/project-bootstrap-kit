@@ -76,6 +76,12 @@ export function loadPolicy(target) {
   const policy = json(safePath(target, "docs/SECURITY_ASSURANCE.json"));
   if (policy.schemaVersion !== 1 || policy.providers?.codeAudit !== "cloudflare" || policy.providers?.dependencies !== "osv" || policy.mantis !== "explicit-request-only") fail("Unsupported security policy/providers.");
   for (const key of ["baselineMaxAgeHours", "dependencyMaxAgeHours", "maxSeconds", "maxAgentInvocations"]) if (!Number.isSafeInteger(policy[key]) || policy[key] < 1 || policy[key] > 100000) fail(`Invalid policy ${key}.`);
+  for (const key of ["requiredCoverageIds", "outOfScopeIds"]) {
+    if (policy[key] !== undefined && (!Array.isArray(policy[key]) ||
+        new Set(policy[key]).size !== policy[key].length || policy[key].some((id) => typeof id !== "string" || !id.trim()))) fail("Invalid coverage policy.");
+  }
+  const required = new Set(policy.requiredCoverageIds);
+  if (policy.outOfScopeIds?.some((id) => required.has(id))) fail("Conflicting coverage policy.");
   const stages = ["planning", "test", "real-data", "release"];
   const requirements = policy.evidenceStages ?? [];
   if (!Array.isArray(requirements)) fail("Invalid evidenceStages.");
@@ -242,15 +248,77 @@ export function validatePlan(plan, approval, now = new Date(), verifyDatabase = 
 }
 export function requireApproval(plan, approval) { if (!approval) fail("Human authorization is required; preview the plan first."); return validatePlan(plan, approval); }
 export function elapsedHours(date, now) { const age = (now.getTime() - Date.parse(date)) / 3600000; if (!Number.isFinite(age) || age < -1 / 60) return Infinity; return Math.max(0, age); }
+export function coverageSummary(ledger) {
+  const counts = { total: ledger.length, covered: 0, candidate: 0, out_of_scope: 0, not_applicable: 0, other: 0 };
+  for (const { status } of ledger) {
+    if (["covered", "candidate", "out_of_scope", "not_applicable"].includes(status)) counts[status]++;
+    else counts.other++;
+  }
+  return counts;
+}
+
+function verifiedLedger(plan, result) {
+  const entries = result.evidence.filter((e) => path.basename(e.path) === "coverage-ledger.json");
+  if (entries.length !== 1) fail("Expected one coverage ledger.");
+  const [entry] = entries;
+  const rel = path.relative(plan.outputRoot, entry.path).split(path.sep).join("/");
+  const bytes = readFile(safePath(plan.outputRoot, rel));
+  if (digest(bytes) !== entry.digest) fail("Changed coverage ledger.");
+  const ledger = JSON.parse(bytes.toString("utf8"));
+  if (!Array.isArray(ledger) || !result.coverage || digest(coverageSummary(ledger)) !== digest(result.coverage)) {
+    fail("Missing or inconsistent coverage breakdown. Reimport the original report.");
+  }
+  return ledger;
+}
+
+function assessCoverage(plan, result, decisions, now, blocked, review) {
+  const ledger = verifiedLedger(plan, result);
+  const required = new Set(plan.policy.requiredCoverageIds);
+  const outside = new Set(plan.policy.outOfScopeIds);
+  const byUnit = new Map();
+  for (const row of decisions) {
+    if (row?.kind !== "coverage" || row.planDigest !== plan.integrity || row.resultDigest !== result.integrity) continue;
+    if (!byUnit.has(row.coverageId)) byUnit.set(row.coverageId, []);
+    byUnit.get(row.coverageId).push(row);
+  }
+  let pending = 0, missing = 0;
+  for (const unit of ledger) {
+    const id = unit.coverage_id;
+    if (["covered", "candidate"].includes(unit.status)) required.delete(id);
+    if (!["out_of_scope", "not_applicable"].includes(unit.status) || required.has(id)) continue;
+    const rows = byUnit.get(id) ?? [];
+    if (rows.some((row) => row.disposition === "required" || row.boundaryPending === true)) {
+      missing++;
+      continue;
+    }
+    const [row] = rows;
+    const expected = unit.status === "out_of_scope" ? "outside_plan" : "not_applicable";
+    const expires = typeof row?.expiresAt === "string" ? Date.parse(row.expiresAt) : NaN;
+    if (rows.length !== 1 || row.disposition !== expected || row.boundaryPending !== false ||
+        !plan.policy.owner?.trim() || row.owner !== plan.policy.owner ||
+        typeof row.reason !== "string" || !row.reason.trim() ||
+        !(expires > now.getTime() && expires <= Date.parse(result.completedAt) + plan.policy.baselineMaxAgeHours * 3600000) ||
+        (expected === "outside_plan" && !outside.has(id))) pending++;
+  }
+  if (missing || required.size) blocked.push(`cloudflare: required coverage missing (${missing + required.size})`);
+  if (pending) review.push(`cloudflare: exclusions require review (${pending})`);
+  return { ...result.coverage, pending, missingRequired: missing + required.size };
+}
+
 export function evaluate(plan, runs, now = new Date(), decisions = [], receipt) {
   validatePlan(plan, undefined, now);
   const blocked = [], review = [];
+  let coverage = null;
   let cloudflareStatus = "not_submitted";
   if (receipt !== undefined) {
     checkSeal(receipt);
     if (runs.cloudflare || receipt.kind !== "cloudflare-rejection" || receipt.planDigest !== plan.integrity ||
         !["invalid_format", "plan_mismatch", "verification_failed"].includes(receipt.status)) fail("Invalid or conflicting Cloudflare receipt.");
     cloudflareStatus = receipt.status;
+    const fields = ["total", "covered", "candidate", "out_of_scope", "not_applicable", "other"];
+    if (fields.every((key) => Number.isSafeInteger(receipt.coverage?.[key]) && receipt.coverage[key] >= 0)) {
+      coverage = Object.fromEntries(fields.map((key) => [key, receipt.coverage[key]]));
+    }
   }
   if (plan.trigger === "release" && (plan.scopes.length !== 1 || plan.scopes[0] !== ".")) blocked.push("Release requires a full-target baseline; a scoped audit alone cannot pass this gate.");
   for (const id of Object.keys(ROLES)) {
@@ -268,18 +336,25 @@ export function evaluate(plan, runs, now = new Date(), decisions = [], receipt) 
       try { if (!inside(plan.outputRoot, evidence.path) || digest(readFile(safePath(plan.outputRoot, path.relative(plan.outputRoot, evidence.path).split(path.sep).join("/")))) !== evidence.digest) blocked.push(`${id}: changed evidence`); }
       catch { blocked.push(`${id}: unavailable evidence`); }
     }
+    if (id === "cloudflare") {
+      if (!result.coverage) review.push("cloudflare: unknown coverage breakdown; reimport the original report");
+      else {
+        try { coverage = assessCoverage(plan, result, decisions, now, blocked, review); }
+        catch { blocked.push("cloudflare: invalid coverage evidence"); }
+      }
+    }
     for (const finding of result.findings) {
       if (finding.verdict === "rejected") continue;
       if (["high", "critical"].includes(finding.severity) || finding.verdict === "needs_validation") blocked.push(`${id}: ${finding.id}`);
       else {
-        const accepted = decisions.some((decision) => decision.provider === id && decision.finding === finding.id && decision.resultDigest === result.integrity && decision.planDigest === plan.integrity && typeof decision.owner === "string" && decision.owner.trim() && typeof decision.reason === "string" && decision.reason.trim() && typeof decision.mitigation === "string" && decision.mitigation.trim() && Date.parse(decision.expiresAt) > now.getTime());
+        const accepted = decisions.some((decision) => decision && decision.kind !== "coverage" && decision.provider === id && decision.finding === finding.id && decision.resultDigest === result.integrity && decision.planDigest === plan.integrity && typeof decision.owner === "string" && decision.owner.trim() && typeof decision.reason === "string" && decision.reason.trim() && typeof decision.mitigation === "string" && decision.mitigation.trim() && Date.parse(decision.expiresAt) > now.getTime());
         if (!accepted) review.push(`${id}: ${finding.id}`);
       }
     }
     if (result.coverageGaps?.length) blocked.push(`${id}: incomplete coverage`);
   }
   if (!plan.policy.owner?.trim()) review.push("Configure and review the project security owner.");
-  return { schemaVersion: 1, cloudflareStatus, state: blocked.length ? "BLOCKED" : review.length ? "REVIEW_REQUIRED" : "READY", blocked, review, planDigest: plan.integrity, note: "Evidence validation is not proof of the reviewer identity, absence of vulnerabilities, or approval to publish." };
+  return { schemaVersion: 1, cloudflareStatus, coverage, state: blocked.length ? "BLOCKED" : review.length ? "REVIEW_REQUIRED" : "READY", blocked, review, planDigest: plan.integrity, note: "Evidence validation is not proof of the reviewer identity, absence of vulnerabilities, or approval to publish." };
 }
 export function acceptFindings(plan, provider, result, ids, reason, expiresAt, approval, mitigation) {
   requireApproval(plan, approval); checkSeal(result);
@@ -295,6 +370,7 @@ export function reuseResult(plan, previousPlan, result, approval) {
   if (result.kind !== "security-result" || result.schemaVersion !== 1 || result.state !== "complete" ||
       !plan.required.includes(result.provider) || result.sourceFingerprint !== previousPlan.sourceFingerprint ||
       plan.target !== previousPlan.target || result.planDigest !== previousPlan.integrity || plan.sourceFingerprint !== previousPlan.sourceFingerprint || plan.policyDigest !== previousPlan.policyDigest || digest(plan.scopes) !== digest(previousPlan.scopes) || digest(plan.providers[result.provider]?.lock) !== digest(previousPlan.providers[result.provider]?.lock) || plan.outputRoot !== previousPlan.outputRoot) fail("Prior evidence is not compatible with this plan.");
+  if (result.provider === "cloudflare") verifiedLedger(previousPlan, result);
   if (result.provider === "cloudflare" && result.crossEnvironment &&
       (!plan.sourceIdentity?.commit || plan.sourceIdentity.commit !== result.crossEnvironment.commit)) fail("Cross-environment commit mismatch.");
   if (result.provider === "osv") {

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { acceptFindings, createPlan, preflight, digest, evaluate, installed, json, readFile, reuseResult, safePath, seal, validatePlan } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
+import { acceptFindings, createPlan, coverageSummary, preflight, digest, evaluate, installed, json, readFile, reuseResult, safePath, seal, validatePlan } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
 import { installProvider } from "../boilerplate/skills/security-gate/scripts/install.mjs";
 import { importCloudflare, importOsv, noDependencies, normalizeOsv, runOsv } from "../boilerplate/skills/security-gate/scripts/providers.mjs";
 import { dryRun, apply } from "../upgrades/security-assurance/handler.mjs";
@@ -42,8 +42,10 @@ function cfReport(f, plan, findings = [], ledger = [{ status: "covered", coverag
   return dir;
 }
 function evidenceResult(f, plan, provider, findings = []) {
-  const file = put(f.outputRoot, `evidence-${provider}-${Date.now()}-${Math.random()}.json`, "{}\n");
-  return seal({ schemaVersion: 1, kind: "security-result", provider, planDigest: plan.integrity, sourceFingerprint: plan.sourceFingerprint, completedAt: new Date().toISOString(), databaseAt: new Date().toISOString(), state: "complete", findings, coverageGaps: [], evidence: [{ path: file, digest: digest(readFile(file)) }] });
+  const ledger = [{ status: "covered", coverage_id: "fixture" }];
+  const extra = provider === "cloudflare" ? { coverage: coverageSummary(ledger) } : {};
+  const file = provider === "cloudflare" ? put(fs.mkdtempSync(path.join(f.outputRoot, "run-")), "coverage-ledger.json", ledger) : put(f.outputRoot, `evidence-${provider}-${Date.now()}-${Math.random()}.json`, "{}\n");
+  return seal({ ...extra, schemaVersion: 1, kind: "security-result", provider, planDigest: plan.integrity, sourceFingerprint: plan.sourceFingerprint, completedAt: new Date().toISOString(), databaseAt: new Date().toISOString(), state: "complete", findings, coverageGaps: [], evidence: [{ path: file, digest: digest(readFile(file)) }] });
 }
 try {
   await test("preflight discloses only comparison fields", (f) => {
@@ -217,6 +219,96 @@ try {
   await test("dependency N/A needs explicit owner review and no manifests", (f) => { const plan = f.make(); const result = noDependencies(plan, "Only built-in runtime modules; reviewed inventory", plan.integrity); assert.equal(result.applicability, "not_applicable"); put(f.target, "package.json", "{}\n"); const next = f.make(); assert.throws(() => noDependencies(next, "none", next.integrity), /manifest/u); });
   await test("Cloudflare import runs validators and checks source/scope", async (f) => { const plan = f.make(); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan); assert.equal(importCloudflare(plan, dir, plan.integrity).state, "complete"); const metadata = json(path.join(dir, "run-metadata.json")); metadata.source_ref = "other"; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /match/u); });
   await test("Cloudflare quick/incomplete/missing capability are rejected", async (f) => { const plan = f.make({ capabilities: {} }); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /capability/u); const metadata = json(path.join(dir, "run-metadata.json")); metadata.run_status = "incomplete"; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /incomplete/u); });
+  await test("all-excluded ledgers retain diagnostic counts and cannot pass", async (f) => {
+    const plan = f.make();
+    await installProvider(plan, "cloudflare", plan.integrity, f.fetch);
+    const dir = cfReport(f, plan, [], [
+      { coverage_id: "one", status: "not_applicable" }, { coverage_id: "two", status: "out_of_scope" },
+    ]);
+    assert.throws(() => importCloudflare(plan, dir, plan.integrity), /empty_coverage/u);
+    const name = fs.readdirSync(f.outputRoot).find((file) => file.startsWith("cloudflare-rejection-"));
+    const gate = evaluate(plan, { osv: evidenceResult(f, plan, "osv") }, new Date(), [], json(path.join(f.outputRoot, name)));
+    assert.equal(gate.state, "BLOCKED");
+    assert.deepEqual(gate.coverage, { total: 2, covered: 0, candidate: 0, other: 0, out_of_scope: 1, not_applicable: 1 });
+  });
+  await test("coverage decisions are private, bounded, specific to a plan and never clear blockers", async (f) => {
+    const policy = "docs/SECURITY_ASSURANCE.json";
+    put(f.target, policy, { ...json(path.join(f.target, policy)), outOfScopeIds: ["private-out"] });
+    const opts = { trigger: "change", scopes: ["src"] };
+    const plan = f.make(opts);
+    await installProvider(plan, "cloudflare", plan.integrity, f.fetch);
+    const ledger = [
+      { status: "covered", coverage_id: "one" },
+      { status: "out_of_scope", coverage_id: "private-out", unresolved: ["private-note"] },
+      { status: "not_applicable", coverage_id: "private-na", unresolved: ["private-note"] },
+    ];
+    const dir = cfReport(f, plan, [], ledger);
+    const original = readFile(path.join(dir, "coverage-ledger.json"));
+    const result = importCloudflare(plan, dir, plan.integrity);
+    assert.deepEqual(result.coverage, { total: 3, covered: 1, candidate: 0, other: 0, out_of_scope: 1, not_applicable: 1 });
+    const decide = (coverageId, disposition) => ({
+      kind: "coverage", coverageId, disposition, owner: plan.policy.owner, reason: "private-reason", boundaryPending: false,
+      expiresAt: new Date(Date.now() + 3600000).toISOString(), planDigest: plan.integrity, resultDigest: result.integrity,
+    });
+    const out = decide("private-out", "outside_plan"), na = decide("private-na", "not_applicable");
+    const gate = (rows, p = plan, cloudflare = result) => evaluate(p, { cloudflare, osv: evidenceResult(f, p, "osv") }, new Date(), rows);
+    assert.equal(gate([]).state, "REVIEW_REQUIRED");
+    assert.equal(gate([]).coverage.pending, 2);
+    assert.equal(gate([out, na]).state, "READY");
+    const cliGate = spawnSync(process.execPath, [
+      path.join(kit, "boilerplate/skills/security-gate/scripts/security-gate.mjs"), "gate",
+      "--plan", put(f.outputRoot, "plan.json", plan),
+      "--cloudflare-result", put(f.outputRoot, "cf.json", result),
+      "--osv-result", put(f.outputRoot, "osv.json", evidenceResult(f, plan, "osv")),
+      "--decisions", put(f.outputRoot, "decisions.json", [out, na]),
+    ], { encoding: "utf8" });
+    assert.equal(cliGate.status, 0);
+    assert.equal(JSON.parse(cliGate.stdout).coverage.not_applicable, 1);
+    assert(!cliGate.stdout.includes("private-"));
+    assert(!JSON.stringify(gate([out, na])).includes("private-"));
+    for (const change of [{ owner: "other" }, { reason: " " }, { expiresAt: "2000-01-01" }, { resultDigest: "other" }, { disposition: "outside_plan" }]) {
+      assert.equal(gate([out, { ...na, ...change }]).state, "REVIEW_REQUIRED");
+    }
+    assert.equal(gate([out, na, na]).state, "REVIEW_REQUIRED");
+    assert.equal(gate([out, na, { ...na, disposition: "required" }]).state, "BLOCKED");
+    assert.equal(gate([out, { ...na, boundaryPending: true }]).state, "BLOCKED");
+    const high = seal({ ...result, findings: [{ id: "high", severity: "high", verdict: "confirmed" }] });
+    assert.equal(gate([out, na].map((r) => ({ ...r, resultDigest: high.integrity })), plan, high).state, "BLOCKED");
+    const next = f.make(opts);
+    const reused = reuseResult(next, plan, result, next.integrity);
+    assert.equal(gate([out, na], next, reused).state, "REVIEW_REQUIRED");
+    assert.equal(gate([out, na].map((r) => ({ ...r, resultDigest: reused.integrity, planDigest: next.integrity })), next, reused).state, "READY");
+    const legacy = seal({ ...result, coverage: undefined });
+    assert.equal(gate([], plan, legacy).coverage, null);
+    assert.equal(gate([], plan, legacy).state, "REVIEW_REQUIRED");
+    assert.throws(() => reuseResult(next, plan, legacy, next.integrity), /Reimport/u);
+    assert.deepEqual(readFile(path.join(dir, "coverage-ledger.json")), original);
+    put(dir, "coverage-ledger.json", ledger.slice(0, 1));
+    assert.equal(gate([out, na]).state, "BLOCKED");
+    assert.throws(() => reuseResult(next, plan, result, next.integrity), /Changed coverage/u);
+  });
+  await test("full coverage distinguishes unplanned exclusions from missing mandatory units", async (f) => {
+    const policy = "docs/SECURITY_ASSURANCE.json";
+    const base = json(path.join(f.target, policy));
+    const first = f.make();
+    await installProvider(first, "cloudflare", first.integrity, f.fetch);
+    for (const requiredCoverageIds of [[], ["excluded"], ["absent"]]) {
+      put(f.target, policy, { ...base, requiredCoverageIds });
+      const plan = f.make();
+      const dir = cfReport(f, plan, [], [{ coverage_id: "done", status: "covered" }, { coverage_id: "excluded", status: "out_of_scope" }]);
+      const cloudflare = importCloudflare(plan, dir, plan.integrity);
+      const gate = evaluate(plan, { cloudflare, osv: evidenceResult(f, plan, "osv") }, new Date(), [{
+        kind: "coverage", coverageId: "excluded", disposition: "outside_plan", planDigest: plan.integrity, resultDigest: cloudflare.integrity,
+        boundaryPending: false, owner: plan.policy.owner, reason: "unexpected", expiresAt: new Date(Date.now() + 3600000).toISOString(),
+      }]);
+      assert.equal(gate.coverage.out_of_scope, 1);
+      assert.equal(gate.state, requiredCoverageIds.length ? "BLOCKED" : "REVIEW_REQUIRED");
+    }
+    put(f.target, policy, { ...base, requiredCoverageIds: ["x"], outOfScopeIds: ["x"] });
+    assert.throws(() => f.make(), /Conflicting/u);
+    put(f.target, policy, { ...base, requiredCoverageIds: ["x", "x"] });
+    assert.throws(() => f.make(), /Invalid coverage/u);
+  });
   await test("dangling/deferred coverage cannot pass", async (f) => { const plan = f.make(); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan, [], [{ status: "candidate", coverage_id: "one", result_fingerprints: ["missing"] }]); assert.equal(importCloudflare(plan, dir, plan.integrity).coverageGaps.length, 1); });
   await test("both current zero-finding results pass only with evidence", (f) => { const plan = f.make(); const runs = { cloudflare: evidenceResult(f, plan, "cloudflare"), osv: evidenceResult(f, plan, "osv") }; assert.equal(evaluate(plan, runs).state, "READY"); assert.equal(evaluate(plan, { osv: runs.osv }).state, "BLOCKED"); });
   await test("tampered or deleted evidence blocks readiness", (f) => { const plan = f.make(); const runs = { cloudflare: evidenceResult(f, plan, "cloudflare"), osv: evidenceResult(f, plan, "osv") }; fs.unlinkSync(runs.osv.evidence[0].path); assert.equal(evaluate(plan, runs).state, "BLOCKED"); });

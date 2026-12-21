@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { checkSeal, digest, fail, installed, installGroups, inside, json, mkdirSafe, readFile, relative, requireApproval, safePath, seal, snapshot, validatePlan, writeExclusive } from "./security-lib.mjs";
+import { checkSeal, coverageSummary, digest, fail, installed, installGroups, inside, json, mkdirSafe, readFile, relative, requireApproval, safePath, seal, snapshot, validatePlan, writeExclusive } from "./security-lib.mjs";
 
 function resultBase(plan, provider, evidence, state = "complete") {
   return { schemaVersion: 1, kind: "security-result", provider, planDigest: plan.integrity, sourceFingerprint: plan.sourceFingerprint, completedAt: new Date().toISOString(), state, findings: [], coverageGaps: [], evidence };
@@ -150,8 +150,10 @@ export function importCloudflare(plan, dir, approval) {
     if (run.status !== 0) receipt.reasons.push(key + "_validator_" + receipt.validators[key]);
   }
   const raw = read("findings.json"), ledger = read("coverage-ledger.json");
+  receipt.coverage = receipt.validators.coverage === "passed" && Array.isArray(ledger) &&
+    ledger.every((unit) => typeof unit?.status === "string") ? coverageSummary(ledger) : null;
   const reasons = receipt.reasons;
-  if (!Array.isArray(raw) || !Array.isArray(ledger) || !ledger.some((unit) => ["covered", "candidate"].includes(unit?.status))) reasons.push("invalid_findings_or_empty_coverage");
+  if (!Array.isArray(raw) || !receipt.coverage || !ledger.some((unit) => ["covered", "candidate"].includes(unit?.status))) reasons.push("invalid_findings_or_empty_coverage");
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
     reasons.push("invalid_metadata");
     reject("invalid_format");
@@ -196,5 +198,5 @@ export function importCloudflare(plan, dir, approval) {
   const findings = raw.map((item) => ({ id: item.fingerprint, verdict: item.verdict, severity: item.verdict === "confirmed" ? item.severity.overall_severity : null }));
   return seal({ ...resultBase(plan, "cloudflare", retained),
     ...(portable ? { crossEnvironment: { commit: plan.sourceIdentity.commit, scopeOrderChanged: orderOnly } } : {}),
-    execution: receipt.execution, validators: receipt.validators, completedAt: metadata.completed_at, findings, coverageGaps: gaps.map((unit) => unit.coverage_id), profile: metadata.profile });
+    coverage: receipt.coverage, execution: receipt.execution, validators: receipt.validators, completedAt: metadata.completed_at, findings, coverageGaps: gaps.map((unit) => unit.coverage_id), profile: metadata.profile });
 }

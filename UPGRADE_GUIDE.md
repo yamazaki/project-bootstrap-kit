@@ -4,6 +4,12 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.18.0 監査除外の確認
+
+development の各 surface で security-gate 一式と SECURITY_ASSURANCE.md を通常の state scan / plan で比較し、固有変更を保持して apply 後に再 scan する。state なしの既導入先は同じ範囲を手動統合する。profile の再導入は不要。方針 JSON の追加キーは任意。計画前に必須・対象外の単位を確認する。
+
+旧 Cloudflare 結果の内訳は不明として扱う。旧計画と原本を保持し、同じ有効な計画で再取込する。計画・対象・証跡が照合できなければ再計画・再監査する。旧結果や原本に件数を追記しない。戻す場合は以前の文書・skill・state を揃えて復元し、除外を手動で確認する。
+
 ## v0.17.0 監査証跡の照合
 
 development の state 管理先は通常の scan / plan で SECURITY_ASSURANCE.md と各 surface の security-gate 一式を確認し、ローカル編集を統合して apply 後に再 scan する。state なしの既導入先は同じ範囲を手動比較する。既存の owner・期限を維持し、必要な証拠の段階を JSON に追記する。profile の再導入は不要。更新後は計画を再生成し、照合できない旧証跡は再検査する。別環境の静的監査では両側の gate を更新し、監査開始時に source-identity.json を原本とひもづける。旧報告の値を変更しない。戻す場合は更新前の文書・skill・state を一緒に復元し、計画を作り直す。
