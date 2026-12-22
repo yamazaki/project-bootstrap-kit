@@ -34,3 +34,9 @@ runtime tool・raw report・DBはbootstrap baselineに含めない。adapterとp
 ## 監査単位と除外判断
 
 Cloudflare 取込時に原本台帳の covered、candidate、out_of_scope、not_applicable、その他を別集計する。全件除外は受理不可。計画の requiredCoverageIds が未確認、または責任者が必須・境界未確認と判断した場合は BLOCKED。対象外には outOfScopeIds との一致、非該当には適用条件の確認が必要。両方とも owner・理由・期限・単位 ID を計画と結果の digest に束縛し、情報不足は REVIEW_REQUIRED とする。既存の停止条件を維持する。個別判断は非公開の decisions に置く。再利用時に元台帳の digest と集計を再検証し、判断は引き継がない。旧結果の内訳は null とし、再取込まで再利用しない。
+
+## 証跡の差分診断
+
+diagnose は有効な現計画と整合性確認済みの旧計画を読み、版・対象・設定・規則・依存入力・DBの変化を併記する。非公開計画の sourceEntries は snapshot の相対パス・mode・hash で、整形済み計画が16 MiBを超える場合は省略する。旧明細がない場合は内訳不明。用途は旧方針の diagnosticPaths による完全一致の参考分類で、無影響の推定や自動免除に使わない。
+
+新旧の証跡は同一時点で個別評価し、共有出力を固定語彙・件数・真偽・不明に限る。旧計画は当時の作業領域の有効性を保証しない。診断は書込み・日時更新・承認移植・合否判定を行わない。現計画の gate と reuse の要件は維持する。

@@ -4,6 +4,12 @@
 
 ### Distribution
 
+## v0.19.0 - 2026-12-22
+
+### Distribution
+
+- security-gate に読み取り専用の diagnose を追加。新旧計画の変更点、証跡の鮮度、停止理由と除外判断待ちを集計する。
+
 ## v0.18.0 - 2026-12-21
 
 ### Distribution

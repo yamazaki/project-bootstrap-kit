@@ -75,3 +75,31 @@ For each exclusion review the original unresolved entries. In the private array 
 ```
 
 Use outside_plan only for out_of_scope IDs listed in the plan policy. Use not_applicable only for a corresponding unit with an evidenced unmet condition. Record required or set boundaryPending to true for an unverified required boundary. These block even with conflicting approvals. Missing, expired or ambiguous decisions require review. Set expiry no later than completedAt plus baselineMaxAgeHours. Reuse checks the ledger digest and counts, then requires fresh decisions for the new plan and result. Never transfer decisions automatically or include individual reasons in shared diagnostics.
+
+## Read-only evidence diagnosis
+
+Pin a candidate checkout and keep plans, receipts, owner decisions and later review notes in separate private files outside it. Review the build and deployment inputs before planning. Optionally declare exact project-relative paths in the policy, for example
+
+```json
+{
+  "diagnosticPaths": {
+    "notes/review.md": "record",
+    "src/help.md": "artifact",
+    "dist/app.js": "generated",
+    "deploy.json": "config",
+    "tools/check.js": "rules"
+  }
+}
+```
+
+The earlier plan supplies the mapping. A role describes intended use only. Unmapped paths count as unknown. A record count cannot prove append-only history or absence of build effects. Changing this map changes policy. Compare the old plan with a newly generated plan for the live target.
+
+```text
+node <skill>/scripts/security-gate.mjs diagnose --previous-plan <old> --plan <new> --previous-cloudflare-result <old-code> --previous-osv-result <old-scan> --previous-decisions <old-decisions> --cloudflare-result <reused-code> --osv-result <new-scan> --decisions <new-decisions>
+```
+
+Only the two plans are required. Use --cloudflare-receipt or --previous-cloudflare-receipt instead of the corresponding result for a rejection. Missing evidence remains unverified. No --save or approval flag is accepted. Exit zero means diagnosis ran. Use gate separately for readiness.
+
+- changes compares commits, snapshot, scope, policy, provider locks, inputs, network and offline database content and acquisition time. File counts include additions, removals, content and permission changes. Categories can overlap. A null commit comparison or file breakdown is unknown. Old plans and plans that would exceed the 16 MiB JSON limit may lack the inventory.
+- prior and current assess evidence at the same time. Inspect recheck, stopReasons, reviewReasons, pendingExclusions and missingRequired. Consult the private originals for individual findings. The historical view does not validate a live old checkout. For an owner-reviewed inventory with no dependencies, not_applicable indicates that no scan ran. Recheck expired applicability evidence. Fresh timestamps alone cannot establish acceptance.
+- For a database refresh, run OSV again with the new plan. If authorized, use reuse for compatible code evidence. linkedCode compares the supplied code results including their original completion time. Review historical scopeRecords privately and issue new decisions only for the new plan and result. For example, an audit completed Monday at noon with a 72-hour lifetime still expires Thursday at noon after a Tuesday refresh. Verify the owner independently.

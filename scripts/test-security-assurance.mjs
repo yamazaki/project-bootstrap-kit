@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { acceptFindings, createPlan, coverageSummary, preflight, digest, evaluate, installed, json, readFile, reuseResult, safePath, seal, validatePlan } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
+import { acceptFindings, createPlan, coverageSummary, diagnose, preflight, digest, evaluate, installed, json, readFile, reuseResult, safePath, seal, validatePlan } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
 import { installProvider } from "../boilerplate/skills/security-gate/scripts/install.mjs";
 import { importCloudflare, importOsv, noDependencies, normalizeOsv, runOsv } from "../boilerplate/skills/security-gate/scripts/providers.mjs";
 import { dryRun, apply } from "../upgrades/security-assurance/handler.mjs";
@@ -48,6 +48,65 @@ function evidenceResult(f, plan, provider, findings = []) {
   return seal({ ...extra, schemaVersion: 1, kind: "security-result", provider, planDigest: plan.integrity, sourceFingerprint: plan.sourceFingerprint, completedAt: new Date().toISOString(), databaseAt: new Date().toISOString(), state: "complete", findings, coverageGaps: [], evidence: [{ path: file, digest: digest(readFile(file)) }] });
 }
 try {
+  await test("diagnosis separates declared roles, unknowns, mode, inputs and simultaneous changes", (f) => {
+    const policy = "docs/SECURITY_ASSURANCE.json";
+    const roles = { "history.md": "record", "screen.md": "artifact", "settings": "config", "check.js": "rules", "build/out": "generated" };
+    put(f.target, policy, { ...json(path.join(f.target, policy)), diagnosticPaths: roles });
+    for (const name of ["history.md", "screen.md", "settings", "check.js", "package-lock.json"]) put(f.target, name, "v1");
+    const old = f.make();
+    const compare = () => diagnose(f.make(), old).changes;
+    assert.equal(compare().source, false);
+    for (const [file, role] of Object.entries(roles)) {
+      put(f.target, file, "v1\nv2");
+      assert.equal(compare().files[role], 1);
+      if (role === "generated") fs.unlinkSync(path.join(f.target, file));
+      else put(f.target, file, "v1");
+    }
+    put(f.target, "history.md", "v1\nv2");
+    put(f.target, "package-lock.json", "v2");
+    fs.unlinkSync(path.join(f.target, "settings"));
+    fs.chmodSync(path.join(f.target, "check.js"), 0o755);
+    put(f.target, "other.md", "private");
+    put(f.target, policy, { ...old.policy, owner: "different" });
+    const diff = compare();
+    assert(diff.source && diff.policy && diff.inputContents && !diff.inputs);
+    assert.deepEqual(diff.files, { added: 1, removed: 1, content: 3, mode: 1, record: 1, generated: 0, config: 1, rules: 2, artifact: 0, unknown: 2 });
+    assert.equal(diagnose(f.make(), seal({ ...old, sourceEntries: undefined })).changes.files, null);
+    assert.throws(() => diagnose(old, old), /Stale source/u);
+  });
+  await test("CLI diagnoses old and refreshed evidence privately without changing originals or saving", (f) => {
+    const db = fs.mkdtempSync(path.join(f.outputRoot, "db-"));
+    const older = new Date(Date.now() - 365 * 86400000).toISOString();
+    put(db, "osv-scalibr/npm/all.zip", "before");
+    const previous = f.make({ network: "offline", databaseRoot: db, databaseAt: older });
+    const cf = evidenceResult(f, previous, "cloudflare", [{ id: "private-id-coverage", severity: "critical" }]);
+    const osv = seal({ ...evidenceResult(f, previous, "osv"), databaseAt: older });
+    put(db, "osv-scalibr/npm/all.zip", "after");
+    const plan = f.make({ network: "offline", databaseRoot: db, databaseAt: new Date().toISOString() });
+    const reused = reuseResult(plan, previous, cf, plan.integrity);
+    const fresh = evidenceResult(f, plan, "osv");
+    const data = { plan, "previous-plan": previous, "cloudflare-result": reused, "previous-cloudflare-result": cf,
+      "previous-osv-result": osv, "osv-result": { directory: "private", result: fresh }, "previous-decisions": [] };
+    const args = Object.entries(data).flatMap(([key, value]) => ["--" + key, put(f.outputRoot, key + ".json", value)]);
+    const files = [...args.filter(x => !x.startsWith("--")), ...[cf, osv, fresh].map(x => x.evidence[0].path)];
+    const hashes = () => files.map(file => digest(readFile(file)));
+    const before = hashes();
+    const cli = (...extra) => spawnSync(process.execPath, [path.join(kit, "boilerplate/skills/security-gate/scripts/security-gate.mjs"), "diagnose", ...args, ...extra], { encoding: "utf8" });
+    const run = cli();
+    assert.equal(run.status, 0, run.stderr);
+    const summary = JSON.parse(run.stdout);
+    assert(summary.linkedCode && summary.changes.database && summary.changes.acquiredAt && !summary.changes.source);
+    assert.equal(summary.prior.database, "expired");
+    assert.equal(summary.current.database, "fresh");
+    assert.equal(summary.current.stopReasons.findingOrOther, 1);
+    assert.deepEqual(summary.current.recheck, ["cloudflare"]);
+    assert.equal(reused.completedAt, cf.completedAt);
+    for (const value of ["private-id", "api.js", previous.integrity, plan.target, cf.integrity, plan.policy.owner, older, "READY"]) assert(!run.stdout.includes(value));
+    const save = path.join(f.outputRoot, "forbidden");
+    assert.equal(cli("--save", save).status, 1);
+    assert(!fs.existsSync(save));
+    assert.deepEqual(hashes(), before);
+  });
   await test("preflight discloses only comparison fields", (f) => {
     const plan = f.make({ capabilities: { privateNote: "sensitive" } });
     const summary = preflight(plan);
@@ -94,6 +153,8 @@ try {
       const run = spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" });
       assert.equal(run.status, 0, run.stderr);
     };
+    const policyPath = "docs/SECURITY_ASSURANCE.json";
+    put(f.target, policyPath, { ...json(path.join(f.target, policyPath)), diagnosticPaths: { "src/untracked.js": "generated" } });
     git(f.target, "init", "-q");
     git(f.target, "add", ".");
     git(f.target, "commit", "-qm", "fixture");
@@ -133,9 +194,15 @@ try {
     assert.throws(() => receive(report(remotePlan())), /contents_mismatch/u);
     put(other, "src/api.js", original);
     const extra = put(other, "src/untracked.js", "extra");
+    const added = diagnose(remotePlan(), plan).changes;
+    assert.equal(added.commit, false);
+    assert.equal(added.files.generated, 1);
+    assert.equal(added.files.added, 1);
+    assert.equal(added.files.mode, 1);
     assert.throws(() => receive(report(remotePlan())), /files_mismatch/u);
     fs.unlinkSync(extra);
     git(other, "commit", "-q", "--allow-empty", "-m", "other commit");
+    assert.equal(diagnose(remotePlan(), plan).changes.commit, true);
     assert.throws(() => receive(report(remotePlan())), /commit_mismatch/u);
     git(f.target, "commit", "-q", "--allow-empty", "-m", "local head change");
     assert.throws(() => validatePlan(plan), /Stale source/u);
@@ -216,6 +283,16 @@ try {
   await test("OSV clean packages may omit vulnerabilities", (f) => { const raw = rawOsv(f.target); delete raw.results[0].packages[0].vulnerabilities; assert.equal(normalizeOsv(raw, 0).findings.length, 0); });
   await test("OSV errors and empty inventory are never clean", () => { for (const code of [127, 128, 129, 130, null]) assert.throws(() => normalizeOsv({ results: [] }, code)); assert.throws(() => normalizeOsv({ results: [] }, 0), /inventory/u); assert.throws(() => normalizeOsv({}, 0)); });
   await test("OSV imports must cover every planned lockfile", async (f) => { put(f.target, "package-lock.json", "{}\n"); const plan = f.make(); await installProvider(plan, "osv", plan.integrity, f.fetch); const dir = fs.mkdtempSync(path.join(f.outputRoot, "osv-")); put(dir, "osv.json", rawOsv(f.target)); put(dir, "osv-context.json", { planDigest: plan.integrity, network: plan.network, databaseAt: new Date().toISOString(), exitCode: 0, inputs: plan.inputs, toolVersion: f.osv.version, toolDigest: f.osv.assets[0].sha256 }); assert.equal(importOsv(plan, dir, plan.integrity).state, "complete"); put(dir, "osv.json", rawOsv("/other")); assert.throws(() => importOsv(plan, dir, plan.integrity), /every planned/u); });
+  await test("dependency applicability is distinct from a fresh OSV scan", (f) => {
+    const plan = f.make();
+    const osv = noDependencies(plan, "Only built-in modules", plan.integrity);
+    const { current } = diagnose(plan, plan, { osv });
+    assert.equal(current.scan, "not_applicable");
+    assert.equal(current.database, "not_applicable");
+    assert.deepEqual(current.recheck, ["cloudflare"]);
+    const expired = new Date(Date.now() + (plan.policy.dependencyMaxAgeHours + 1) * 3600000);
+    assert(diagnose(plan, plan, { osv }, {}, expired).current.recheck.includes("osv"));
+  });
   await test("dependency N/A needs explicit owner review and no manifests", (f) => { const plan = f.make(); const result = noDependencies(plan, "Only built-in runtime modules; reviewed inventory", plan.integrity); assert.equal(result.applicability, "not_applicable"); put(f.target, "package.json", "{}\n"); const next = f.make(); assert.throws(() => noDependencies(next, "none", next.integrity), /manifest/u); });
   await test("Cloudflare import runs validators and checks source/scope", async (f) => { const plan = f.make(); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan); assert.equal(importCloudflare(plan, dir, plan.integrity).state, "complete"); const metadata = json(path.join(dir, "run-metadata.json")); metadata.source_ref = "other"; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /match/u); });
   await test("Cloudflare quick/incomplete/missing capability are rejected", async (f) => { const plan = f.make({ capabilities: {} }); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /capability/u); const metadata = json(path.join(dir, "run-metadata.json")); metadata.run_status = "incomplete"; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /incomplete/u); });
@@ -276,8 +353,16 @@ try {
     assert.equal(gate([out, na].map((r) => ({ ...r, resultDigest: high.integrity })), plan, high).state, "BLOCKED");
     const next = f.make(opts);
     const reused = reuseResult(next, plan, result, next.integrity);
+    const summary = diagnose(next, plan, { cloudflare: reused, decisions: [out, na] }, { cloudflare: result, decisions: [out, na] });
+    assert(summary.reviewScopeAgain && summary.linkedCode);
+    assert.equal(summary.prior.scopeRecords, 2);
+    assert.equal(summary.current.pendingExclusions, 2);
+    assert.equal(summary.current.stopReasons.notRun, 1);
     assert.equal(gate([out, na], next, reused).state, "REVIEW_REQUIRED");
-    assert.equal(gate([out, na].map((r) => ({ ...r, resultDigest: reused.integrity, planDigest: next.integrity })), next, reused).state, "READY");
+    const renewed = [out, na].map(r => ({ ...r, resultDigest: reused.integrity, planDigest: next.integrity }));
+    assert.equal(gate(renewed, next, reused).state, "READY");
+    assert.equal(diagnose(next, plan, { cloudflare: reused, decisions: renewed },
+      { cloudflare: result, decisions: [out, na] }).reviewScopeAgain, false);
     const legacy = seal({ ...result, coverage: undefined });
     assert.equal(gate([], plan, legacy).coverage, null);
     assert.equal(gate([], plan, legacy).state, "REVIEW_REQUIRED");

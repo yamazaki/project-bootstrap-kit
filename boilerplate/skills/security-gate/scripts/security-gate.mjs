@@ -2,16 +2,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { acceptFindings, createPlan, preflight, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
+import { acceptFindings, createPlan, diagnose, preflight, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
 import { installProvider } from "./install.mjs";
 import { importCloudflare, importOsv, noDependencies, runOsv } from "./providers.mjs";
 
 export async function main(argv) {
   if (!argv.length || ["help", "--help"].includes(argv[0])) {
-    console.log("Commands: plan, preflight, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
+    console.log("Commands: plan, preflight, diagnose, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
     return;
   }
   const command = argv.shift(); const args = {}; const repeated = new Set(["scope", "input", "finding"]);
+  const evidenceKeys = ["cloudflare-receipt", "cloudflare-result", "osv-result", "decisions"];
   const options = {
     plan: ["target", "ai-surface", "trigger", "output-root", "network", "scope", "input", "capabilities", "database-root", "database-at"],
     preflight: ["plan"],
@@ -22,10 +23,11 @@ export async function main(argv) {
     "no-dependencies": ["plan", "approve-plan", "reason"],
     "accept-findings": ["plan", "approve-plan", "provider", "result", "finding", "reason", "expires", "mitigation"],
     reuse: ["plan", "approve-plan", "previous-plan", "result"],
-    gate: ["plan", "cloudflare-receipt", "cloudflare-result", "osv-result", "decisions"],
+    gate: ["plan", ...evidenceKeys],
+    diagnose: ["plan", "previous-plan", ...evidenceKeys, ...evidenceKeys.map(key => "previous-" + key)],
   };
   if (!options[command]) fail("Unknown security command; use --help.");
-  const allowed = new Set([...options[command], "save"]);
+  const allowed = new Set(command === "diagnose" ? options.diagnose : [...options[command], "save"]);
   for (let i = 0; i < argv.length; i += 2) {
     const key = argv[i]?.replace(/^--/u, "");
     if (!argv[i]?.startsWith("--") || !allowed.has(key) || argv[i + 1] === undefined || argv[i + 1].startsWith("--") || (args[key] !== undefined && !repeated.has(key))) fail("Unknown, duplicate, or missing option.");
@@ -43,15 +45,19 @@ export async function main(argv) {
     else if (command === "no-dependencies") value = noDependencies(plan, args.reason, approval);
     else if (command === "accept-findings") value = acceptFindings(plan, args.provider, json(path.resolve(args.result)), args.finding, args.reason, args.expires, approval, args.mitigation);
     else if (command === "reuse") value = reuseResult(plan, json(path.resolve(args["previous-plan"])), json(path.resolve(args.result)), approval);
-    else if (command === "gate") {
-      const savedOsv = args["osv-result"] ? json(path.resolve(args["osv-result"])) : undefined;
-      const osv = typeof savedOsv?.directory === "string" && Object.keys(savedOsv).length === 2
-        ? savedOsv.result ?? savedOsv
-        : savedOsv;
-      const cloudflare = args["cloudflare-result"] ? json(path.resolve(args["cloudflare-result"])) : undefined;
-      value = evaluate(plan, { cloudflare, osv }, new Date(), args.decisions ? json(path.resolve(args.decisions)) : [], args["cloudflare-receipt"] ? json(path.resolve(args["cloudflare-receipt"])) : undefined);
+    else if (command === "gate" || command === "diagnose") {
+      function evidence(prefix) {
+        const read = key => args[prefix + key] ? json(path.resolve(args[prefix + key])) : undefined;
+        const saved = read("osv-result");
+        const osv = typeof saved?.directory === "string" && Object.keys(saved).length === 2 ? saved.result ?? saved : saved;
+        return { cloudflare: read("cloudflare-result"), osv, decisions: read("decisions"), receipt: read("cloudflare-receipt") };
+      }
+      const current = evidence("");
+      value = command === "diagnose"
+        ? diagnose(plan, json(path.resolve(args["previous-plan"] ?? "")), current, evidence("previous-"))
+        : evaluate(plan, current, new Date(), current.decisions, current.receipt);
     }
-    else fail("Commands: plan, preflight, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
+    else fail("Commands: plan, preflight, diagnose, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
   }
   if (args.save) {
     const destination = path.resolve(args.save); const parent = fs.realpathSync(path.dirname(destination));

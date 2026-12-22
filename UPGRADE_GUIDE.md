@@ -4,6 +4,10 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.19.0 監査証跡の差分診断
+
+development の各 surface の security-gate 一式と SECURITY_ASSURANCE.md を通常の state scan / plan で確認し、固有変更を保持して apply、再 scan する。state がない場合は同じ範囲を手動統合する。profile 再導入は不要。旧計画・結果を編集せず、更新後に新計画を作る。旧計画に明細がない場合は次回比較から内訳を利用できる。任意の diagnosticPaths は次の監査前に配布工程と照合して決める。復旧時は文書・skill・state を同じ退避点へ戻し、証跡は保全する。
+
 ## v0.18.0 監査除外の確認
 
 development の各 surface で security-gate 一式と SECURITY_ASSURANCE.md を通常の state scan / plan で比較し、固有変更を保持して apply 後に再 scan する。state なしの既導入先は同じ範囲を手動統合する。profile の再導入は不要。方針 JSON の追加キーは任意。計画前に必須・対象外の単位を確認する。
