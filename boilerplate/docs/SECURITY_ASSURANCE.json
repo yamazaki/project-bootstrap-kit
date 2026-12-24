@@ -6,5 +6,6 @@
   "baselineMaxAgeHours": 720,
   "dependencyMaxAgeHours": 24,
   "maxSeconds": 900,
-  "maxAgentInvocations": 32
+  "maxAgentInvocations": 32,
+  "maxAdditionalCostYen": 0
 }

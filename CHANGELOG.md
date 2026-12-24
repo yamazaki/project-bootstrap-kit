@@ -4,6 +4,12 @@
 
 ### Distribution
 
+## v0.20.0 - 2026-12-25
+
+### Distribution
+
+- security-gate で全体コード監査の時間枠を個別に設定できるようにした。見積もり、呼出しの内訳、追加費用を照合し、audit-stats で規模別の実績を比較できる。
+
 ## v0.19.0 - 2026-12-22
 
 ### Distribution

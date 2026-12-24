@@ -3,13 +3,42 @@
 Run Node.js 22+ using the scripts directory adjacent to this skill. Paths below are examples; select real project and private output locations first. All commands are usable from the generated project without a kit checkout.
 
 ```text
-node <skill>/scripts/security-gate.mjs plan --target <project> --ai-surface codex --trigger release --output-root <existing-private-directory> --network offline --database-root <reviewed-cache> --database-at <ISO-time> --save <external-plan.json>
+node <skill>/scripts/security-gate.mjs plan --estimate <private-estimate.json> --target <project> --ai-surface codex --trigger release --output-root <existing-private-directory> --network offline --database-root <reviewed-cache> --database-at <ISO-time> --save <external-plan.json>
 node <skill>/scripts/security-gate.mjs install --plan <external-plan.json> --provider cloudflare --approve-plan <reviewed-digest>
 node <skill>/scripts/security-gate.mjs install --plan <external-plan.json> --provider osv --approve-plan <reviewed-digest>
 node <skill>/scripts/security-gate.mjs run-osv --plan <external-plan.json> --approve-plan <reviewed-digest> --database-root <reviewed-cache> --database-at <ISO-time> --save <external-osv-result.json>
 node <skill>/scripts/security-gate.mjs import-cloudflare --plan <external-plan.json> --report <external-audit-directory> --approve-plan <reviewed-digest> --save <external-cloudflare-result.json>
 node <skill>/scripts/security-gate.mjs gate --plan <external-plan.json> --osv-result <external-osv-result.json> --cloudflare-result <external-cloudflare-result.json>
 ```
+
+## Code audit estimates and usage
+
+Before a new code audit pass a private JSON file with `--estimate` to `plan`. A plan without an estimate can be used for setup or OSV only. It cannot accept a new code audit. Example for an existing 900-second limit:
+
+```json
+{ "profile": "standard", "seconds": 750, "agentInvocations": 24, "additionalCostYen": 0, "approvedAdditionalCostYen": 0 }
+```
+
+Use positive integer seconds and calls. Use nonnegative whole yen rounded up for charges. The estimate must fit the separately authorized amount, which must fit policy `maxAdditionalCostYen` (default zero). A number in JSON cannot confer approval. Review `preflight.auditBudget` including the estimate. For whole-project standard/deep only, optional `codeAuditMaxSeconds` overrides `maxSeconds`. The latter still controls OSV and narrower scopes. After changes get fresh authorization and preflight. Preserve old decisions.
+
+Include `audit_plan_digest` (the executing plan's integrity, also in preflight.planDigest), `additional_cost_yen` (actual), and `attempts` in the original run-metadata.json. Keep `budget` as the campaign call ceiling within policy. Record elapsed wall time including waits. Count each submitted request once, even if refused before launch. Each attempts entry has an outcome of success, failed, refused (subset of failed), interrupted or unknown, and a boolean retry. The first attempt cannot be a retry. Example fragment for two calls with one retry:
+
+```json
+{
+  "agent_invocations": 2, "additional_cost_yen": 0,
+  "attempts": [{"outcome":"failed","retry":false},{"outcome":"success","retry":true}]
+}
+```
+
+Before each dispatch check remaining time, calls and authorized spend including in-flight work. Stop before exceeding any limit. If stopped, retain incomplete status and `stop_reason` (time, calls, cost or other) with available metadata even if final reports are missing. Import will reject incomplete evidence and retain a private receipt. Never edit earlier metadata to fit a new plan. Legacy plans without auditBudget retain their old limits and may have missing breakdowns.
+
+```text
+node <skill>/scripts/security-gate.mjs audit-stats --record <accepted-result.json> --record <rejection.json>
+```
+
+Select one trusted sealed Cloudflare record per run. Duplicate report digests fail. Exclude misattributed records before comparing projects. This read-only summary emits counts and aligned arrays per scale and budget. Null means missing, including calls and retries without a breakdown. Records without usage contribute to missingUsage only. Completion and call-limit stop rates use known outcomes. More than one limit can apply. A reported complete run may fail import for other reasons. Use gate for readiness.
+
+## Plan and evidence requirements
 
 Triggers: `start / change / dependencies / milestone / release / incident`. Repeat `--scope <relative-path>` for a bounded audit; default is the whole project. Scope cannot contain symlinks/special files. Snapshot excludes `.git`, `node_modules`, `.security-tools`, `.bootstrap-upgrade-diff`, `.DS_Store`, and the installed upstream `security-audit` directories. Code, settings, lockfiles, dirty/untracked content and the policy in scope are hashed. Unrelated docs may be excluded with an explained scope; release review must still cover the full release target and its baseline.
 

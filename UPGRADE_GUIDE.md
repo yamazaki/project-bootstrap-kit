@@ -4,6 +4,12 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.20.0 コード監査の予算と実績
+
+development の各 surface で security-gate 一式と SECURITY_ASSURANCE.md・JSON を通常の state scan / plan で確認し、独自設定を保って apply 後に再 scan する。state なしの既導入先は同じ範囲を手動統合する。profile の再導入は不要。既存の maxSeconds と maxAgentInvocations はそのまま使える。全体監査専用の codeAuditMaxSeconds は任意。maxAdditionalCostYen の省略時は0円。
+
+次のコード監査から両環境で新しい手順を使う。plan に --estimate を渡して承認と preflight をやり直し、開始時から audit_plan_digest、attempts、additional_cost_yen を記録する。見積もりなしの新計画は準備・依存検査に使える。旧計画・原本・超過判定を保存し、新計画への書き換えや不足値の補完をしない。戻すときは設定・文書・skill・state・baseline を同じ退避点に復元する。
+
 ## v0.19.0 監査証跡の差分診断
 
 development の各 surface の security-gate 一式と SECURITY_ASSURANCE.md を通常の state scan / plan で確認し、固有変更を保持して apply、再 scan する。state がない場合は同じ範囲を手動統合する。profile 再導入は不要。旧計画・結果を編集せず、更新後に新計画を作る。旧計画に明細がない場合は次回比較から内訳を利用できる。任意の diagnosticPaths は次の監査前に配布工程と照合して決める。復旧時は文書・skill・state を同じ退避点へ戻し、証跡は保全する。

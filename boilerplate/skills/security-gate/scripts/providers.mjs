@@ -102,6 +102,11 @@ function compareRemoteSource(plan, metadata, remote, reasons) {
       remote.kind !== "source-preflight-v1" || remote.integrity !== metadata.source_identity_digest ||
       remote.targetDigest !== digest(metadata.target) || remote.sourceFingerprint !== metadata.source_ref ||
       !Array.isArray(remote.scopes) || digest(remote.scopes) !== digest(metadata.scope_paths)) reasons.push("preflight_report_mismatch");
+  if (remote.maxSeconds !== (plan.auditBudget?.maxSeconds ?? plan.policy.maxSeconds) ||
+      remote.maxAgentInvocations !== plan.policy.maxAgentInvocations ||
+      digest(remote.auditBudget ?? null) !== digest(plan.auditBudget ?? null) ||
+      (plan.auditBudget && (remote.osvMaxSeconds !== plan.policy.maxSeconds || !remote.planDigest ||
+        remote.planDigest !== metadata.audit_plan_digest))) reasons.push("preflight_budget_mismatch");
   if (remote.toolVersion !== plan.providers.cloudflare.lock.version) reasons.push("tool_version_mismatch");
   if (remote.independentAgents !== true || remote.skillRecognized !== true) reasons.push("remote_capability_mismatch");
   for (const key of ["commit", "files", "contents"]) {
@@ -109,12 +114,55 @@ function compareRemoteSource(plan, metadata, remote, reasons) {
   }
 }
 
+function attemptCounts(attempts, total) {
+  if (!Array.isArray(attempts) || !attempts.length || attempts.length !== total) return null;
+  const counts = { success: 0, failed: 0, interrupted: 0, unknown: 0, retries: 0, refused: 0 };
+  for (const [index, attempt] of attempts.entries()) {
+    if (!["success", "failed", "interrupted", "unknown", "refused"].includes(attempt?.outcome) ||
+        typeof attempt.retry !== "boolean" || (!index && attempt.retry)) return null;
+    if (attempt.retry) counts.retries++;
+    if (attempt.outcome === "refused") { counts.failed++; counts.refused++; }
+    else counts[attempt.outcome]++;
+  }
+  return counts;
+}
+
+function auditUsage(plan, metadata, units, reasons) {
+  const budget = plan.auditBudget;
+  const estimate = budget?.estimate;
+  const calls = metadata.agent_invocations, duration = metadata.duration_seconds, yen = metadata.additional_cost_yen;
+  const counts = attemptCounts(metadata.attempts, calls);
+  const validTime = Number.isFinite(duration) && duration >= 0;
+  const validCalls = Number.isSafeInteger(calls) && calls >= 1;
+  const validCost = Number.isSafeInteger(yen) && yen >= 0;
+  const validLimit = Number.isSafeInteger(metadata.budget) && metadata.budget >= 1 && metadata.budget <= plan.policy.maxAgentInvocations;
+  if (budget && !estimate) reasons.push("missing_estimate");
+  if (estimate && metadata.profile !== estimate.profile) reasons.push("estimate_profile_mismatch");
+  if (!validLimit || !validCalls) reasons.push("invalid_budget_or_count");
+  if (validCalls && (calls > plan.policy.maxAgentInvocations || (validLimit && calls > metadata.budget))) reasons.push("budget_calls");
+  if (!validTime) reasons.push("invalid_duration");
+  else if (duration > (budget?.maxSeconds ?? plan.policy.maxSeconds)) reasons.push("budget_time");
+  if ((budget || metadata.attempts !== undefined) && !counts) reasons.push("invalid_attempts");
+  if (!validCost && (budget || yen !== undefined)) reasons.push("invalid_cost");
+  if (validCost && yen > (estimate?.approvedAdditionalCostYen ?? 0)) reasons.push("budget_cost");
+  const stopped = ["time", "calls", "cost", "other"].includes(metadata.stop_reason) ? metadata.stop_reason : null;
+  if (metadata.stop_reason !== undefined && !stopped) reasons.push("invalid_stop_reason");
+  if (stopped && metadata.run_status === "complete") reasons.push("conflicting_stop_reason");
+  return {
+    profile: ["standard", "deep"].includes(metadata.profile) ? metadata.profile : null,
+    fileCount: budget?.fileCount ?? plan.sourceEntries?.length ?? null, units,
+    callLimit: validLimit ? metadata.budget : null,
+    seconds: validTime ? duration : null, agentInvocations: validCalls ? calls : null,
+    additionalCostYen: validCost ? yen : null, counts, stopped,
+  };
+}
+
 export function importCloudflare(plan, dir, approval) {
   requireApproval(plan, approval);
   const lock = plan.providers.cloudflare.lock;
   if (!lock || installed(plan.target, plan.surface, lock) !== "ready") fail("Cloudflare skill is not installed and verified.");
   const receipt = {
-    kind: "cloudflare-rejection", schemaVersion: 1, planDigest: plan.integrity,
+    auditBudget: plan.auditBudget ?? null, kind: "cloudflare-rejection", schemaVersion: 1, planDigest: plan.integrity,
     execution: "unknown", validators: { findings: "not_checked", coverage: "not_checked" },
     reasons: [], receivedAt: new Date().toISOString(),
   };
@@ -170,6 +218,7 @@ export function importCloudflare(plan, dir, approval) {
   if (portable) {
     compareRemoteSource(plan, metadata, read("source-identity.json"), reasons);
   } else {
+    if (plan.auditBudget && metadata.audit_plan_digest !== plan.integrity) reasons.push("audit_plan_mismatch");
     if (metadata.target !== plan.target) reasons.push("target_mismatch", "source_identity_required");
     if (metadata.source_ref !== plan.sourceFingerprint) reasons.push("source_ref_mismatch");
   }
@@ -181,7 +230,7 @@ export function importCloudflare(plan, dir, approval) {
     if (scopes.some((scope) => !expected.has(scope))) reasons.push("scope_extra");
     reasons.push(orderOnly ? "scope_order_only" : "scope_membership_mismatch");
   }
-  if (!Number.isSafeInteger(metadata.budget) || metadata.budget < 1 || metadata.budget > plan.policy.maxAgentInvocations || !Number.isSafeInteger(metadata.agent_invocations) || metadata.agent_invocations < 1 || metadata.agent_invocations > metadata.budget || !Number.isFinite(metadata.duration_seconds) || metadata.duration_seconds < 0 || metadata.duration_seconds > plan.policy.maxSeconds) reasons.push("budget_count_or_duration");
+  receipt.usage = auditUsage(plan, metadata, receipt.coverage?.total ?? null, reasons);
   if (plan.capabilities.independentAgents !== true) reasons.push("independent_agent_capability");
   if (plan.capabilities.skillRecognized !== true) reasons.push("skill_recognition_capability");
   if (metadata.execution_policy !== "sandboxed-source-and-local-only") reasons.push("execution_policy");
@@ -198,5 +247,6 @@ export function importCloudflare(plan, dir, approval) {
   const findings = raw.map((item) => ({ id: item.fingerprint, verdict: item.verdict, severity: item.verdict === "confirmed" ? item.severity.overall_severity : null }));
   return seal({ ...resultBase(plan, "cloudflare", retained),
     ...(portable ? { crossEnvironment: { commit: plan.sourceIdentity.commit, scopeOrderChanged: orderOnly } } : {}),
+    auditBudget: receipt.auditBudget, usage: receipt.usage, reportDigest: receipt.reportDigest,
     coverage: receipt.coverage, execution: receipt.execution, validators: receipt.validators, completedAt: metadata.completed_at, findings, coverageGaps: gaps.map((unit) => unit.coverage_id), profile: metadata.profile });
 }

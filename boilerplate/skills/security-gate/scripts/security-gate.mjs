@@ -2,19 +2,20 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { acceptFindings, createPlan, diagnose, preflight, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
+import { acceptFindings, auditStats, createPlan, diagnose, preflight, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
 import { installProvider } from "./install.mjs";
 import { importCloudflare, importOsv, noDependencies, runOsv } from "./providers.mjs";
 
 export async function main(argv) {
   if (!argv.length || ["help", "--help"].includes(argv[0])) {
-    console.log("Commands: plan, preflight, diagnose, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
+    console.log("Commands: plan, preflight, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
     return;
   }
-  const command = argv.shift(); const args = {}; const repeated = new Set(["scope", "input", "finding"]);
+  const command = argv.shift(); const args = {}; const repeated = new Set(["scope", "input", "finding", "record"]);
   const evidenceKeys = ["cloudflare-receipt", "cloudflare-result", "osv-result", "decisions"];
   const options = {
-    plan: ["target", "ai-surface", "trigger", "output-root", "network", "scope", "input", "capabilities", "database-root", "database-at"],
+    "audit-stats": ["record"],
+    plan: ["estimate", "target", "ai-surface", "trigger", "output-root", "network", "scope", "input", "capabilities", "database-root", "database-at"],
     preflight: ["plan"],
     install: ["plan", "approve-plan", "provider"],
     "run-osv": ["plan", "approve-plan", "database-root", "database-at"],
@@ -27,14 +28,15 @@ export async function main(argv) {
     diagnose: ["plan", "previous-plan", ...evidenceKeys, ...evidenceKeys.map(key => "previous-" + key)],
   };
   if (!options[command]) fail("Unknown security command; use --help.");
-  const allowed = new Set(command === "diagnose" ? options.diagnose : [...options[command], "save"]);
+  const allowed = new Set(["diagnose", "audit-stats"].includes(command) ? options[command] : [...options[command], "save"]);
   for (let i = 0; i < argv.length; i += 2) {
     const key = argv[i]?.replace(/^--/u, "");
     if (!argv[i]?.startsWith("--") || !allowed.has(key) || argv[i + 1] === undefined || argv[i + 1].startsWith("--") || (args[key] !== undefined && !repeated.has(key))) fail("Unknown, duplicate, or missing option.");
     if (repeated.has(key)) (args[key] ??= []).push(argv[i + 1]); else args[key] = argv[i + 1];
   }
   let value;
-  if (command === "plan") value = createPlan({ target: args.target, surface: args["ai-surface"], trigger: args.trigger, scopes: args.scope, outputRoot: args["output-root"], network: args.network, inputs: args.input, capabilities: args.capabilities ? json(path.resolve(args.capabilities)) : {}, databaseRoot: args["database-root"], databaseAt: args["database-at"] });
+  if (command === "audit-stats") value = auditStats((args.record ?? []).map(file => json(path.resolve(file))));
+  else if (command === "plan") value = createPlan({ estimate: args.estimate ? json(path.resolve(args.estimate)) : null, target: args.target, surface: args["ai-surface"], trigger: args.trigger, scopes: args.scope, outputRoot: args["output-root"], network: args.network, inputs: args.input, capabilities: args.capabilities ? json(path.resolve(args.capabilities)) : {}, databaseRoot: args["database-root"], databaseAt: args["database-at"] });
   else {
     const plan = json(path.resolve(args.plan ?? "")); const approval = args["approve-plan"];
     if (command === "preflight") value = preflight(plan);
@@ -57,7 +59,7 @@ export async function main(argv) {
         ? diagnose(plan, json(path.resolve(args["previous-plan"] ?? "")), current, evidence("previous-"))
         : evaluate(plan, current, new Date(), current.decisions, current.receipt);
     }
-    else fail("Commands: plan, preflight, diagnose, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
+    else fail("Commands: plan, preflight, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
   }
   if (args.save) {
     const destination = path.resolve(args.save); const parent = fs.realpathSync(path.dirname(destination));

@@ -76,6 +76,9 @@ export function loadPolicy(target) {
   const policy = json(safePath(target, "docs/SECURITY_ASSURANCE.json"));
   if (policy.schemaVersion !== 1 || policy.providers?.codeAudit !== "cloudflare" || policy.providers?.dependencies !== "osv" || policy.mantis !== "explicit-request-only") fail("Unsupported security policy/providers.");
   for (const key of ["baselineMaxAgeHours", "dependencyMaxAgeHours", "maxSeconds", "maxAgentInvocations"]) if (!Number.isSafeInteger(policy[key]) || policy[key] < 1 || policy[key] > 100000) fail(`Invalid policy ${key}.`);
+  if (policy.codeAuditMaxSeconds !== undefined && (!Number.isSafeInteger(policy.codeAuditMaxSeconds) ||
+      policy.codeAuditMaxSeconds < 1 || policy.codeAuditMaxSeconds > 100000)) fail("Invalid policy codeAuditMaxSeconds.");
+  if (policy.maxAdditionalCostYen !== undefined && !nonnegative(policy.maxAdditionalCostYen)) fail("Invalid policy maxAdditionalCostYen.");
   for (const key of ["requiredCoverageIds", "outOfScopeIds"]) {
     if (policy[key] !== undefined && (!Array.isArray(policy[key]) ||
         new Set(policy[key]).size !== policy[key].length || policy[key].some((id) => typeof id !== "string" || !id.trim()))) fail("Invalid coverage policy.");
@@ -198,7 +201,26 @@ export function databaseSnapshot(root) {
   if (!entries.some((entry) => entry.path.endsWith("/all.zip"))) fail("Offline database has no ecosystem/all.zip files.");
   return { root, fingerprint: digest(entries) };
 }
-export function createPlan({ target, surface, trigger, scopes = ["."], outputRoot, network = "offline", inputs, capabilities = {}, databaseRoot, databaseAt }, now = new Date()) {
+const nonnegative = value => Number.isSafeInteger(value) && value >= 0;
+function auditBudget(policy, scopes, fileCount, estimate = null) {
+  const full = scopes.length === 1 && scopes[0] === ".";
+  const maxSeconds = full ? policy.codeAuditMaxSeconds ?? policy.maxSeconds : policy.maxSeconds;
+  const maxAgentInvocations = policy.maxAgentInvocations;
+  const maxAdditionalCostYen = policy.maxAdditionalCostYen ?? 0;
+  if (estimate !== null) {
+    const fields = ["profile", "seconds", "agentInvocations", "additionalCostYen", "approvedAdditionalCostYen"];
+    if (Object.keys(estimate).some(key => !fields.includes(key)) || !["standard", "deep"].includes(estimate.profile) ||
+        !Number.isSafeInteger(estimate.seconds) || estimate.seconds < 1 || estimate.seconds > maxSeconds ||
+        !Number.isSafeInteger(estimate.agentInvocations) || estimate.agentInvocations < 1 || estimate.agentInvocations > maxAgentInvocations ||
+        !nonnegative(estimate.additionalCostYen) || !nonnegative(estimate.approvedAdditionalCostYen) ||
+        estimate.additionalCostYen > estimate.approvedAdditionalCostYen || estimate.approvedAdditionalCostYen > maxAdditionalCostYen) {
+      fail("Invalid audit estimate or budget exceeded. Review time, calls and separate spending authorization.");
+    }
+  }
+  return { full, fileCount, maxSeconds, maxAgentInvocations, maxAdditionalCostYen, estimate };
+}
+
+export function createPlan({ target, surface, trigger, scopes = ["."], outputRoot, network = "offline", inputs, capabilities = {}, estimate, databaseRoot, databaseAt }, now = new Date()) {
   target = fs.realpathSync(target);
   outputRoot = fs.realpathSync(outputRoot);
   if (inside(target, outputRoot) || inside(outputRoot, target)) fail("Choose a separate existing private output directory outside the target (not its ancestor).");
@@ -214,10 +236,12 @@ export function createPlan({ target, surface, trigger, scopes = ["."], outputRoo
     schemaVersion: 1, kind: "security-plan", id: crypto.randomUUID(), createdAt: now.toISOString(),
     target, surface, trigger, scopes, outputRoot, network, policy, policyDigest: digest(policy), sourceFingerprint: source.fingerprint,
     sourceIdentity: sourceIdentity(target, source),
+    auditBudget: auditBudget(policy, scopes, source.entries.length, estimate),
     inputs: [...new Set(dependencies)].sort(), inputHashes: Object.fromEntries(dependencies.map((file) => [file, digest(readFile(safePath(target, file)))])),
     providers: Object.fromEntries(Object.keys(ROLES).map((id) => [id, { lock: locks[id], state: installed(target, surface, locks[id]), profile: ROLES[id].profile }])),
     capabilities, database: databaseRoot ? { ...databaseSnapshot(databaseRoot), acquiredAt: databaseAt } : null, required: ["cloudflare", "osv"], optional: [],
-    next: "Review profiles, source/scope, install destinations, network, budget and output. Ask for install-and-audit approval if not already authorized. Mantis is explicit-request-only.",
+    next: !estimate ? "For code audits supply --estimate, review the new plan and obtain authorization before starting." :
+      "Review profiles, source/scope, install destinations, network, budget and output. Ask for install-and-audit approval if not already authorized. Mantis is explicit-request-only.",
   };
   // Keep large plans readable by the existing bounded JSON reader.
   const detailed = seal({ ...plan, sourceEntries: source.entries });
@@ -232,7 +256,9 @@ export function preflight(plan) {
     method: "sha256-canonical-sorted-path-mode-sha256-v1", sourceFingerprint: plan.sourceFingerprint,
     targetDigest: digest(plan.target), toolVersion: plan.providers.cloudflare.lock?.version ?? null,
     independentAgents: independentAgents === true, skillRecognized: skillRecognized === true, sandbox: sandbox === true,
-    maxSeconds: plan.policy.maxSeconds, maxAgentInvocations: plan.policy.maxAgentInvocations,
+    planDigest: plan.integrity, auditBudget: plan.auditBudget ?? null,
+    maxSeconds: plan.auditBudget?.maxSeconds ?? plan.policy.maxSeconds, maxAgentInvocations: plan.policy.maxAgentInvocations,
+    osvMaxSeconds: plan.policy.maxSeconds,
   });
 }
 export function validatePlan(plan, approval, now = new Date(), verifyDatabase = true) {
@@ -246,8 +272,12 @@ function validateSource(plan, approval, now, verifyDatabase) {
   const age = now.getTime() - Date.parse(plan.createdAt);
   if (!Number.isFinite(age) || age < -60000 || (approval !== undefined && age > 24 * 3600000)) fail("Expired plan; regenerate and review.");
   const source = snapshot(plan.target, plan.scopes);
-  if (digest(loadPolicy(plan.target)) !== plan.policyDigest || source.fingerprint !== plan.sourceFingerprint ||
+  if (digest(plan.policy) !== plan.policyDigest || digest(loadPolicy(plan.target)) !== plan.policyDigest || source.fingerprint !== plan.sourceFingerprint ||
       (plan.sourceIdentity && digest(sourceIdentity(plan.target, source)) !== digest(plan.sourceIdentity))) fail("Stale source/policy; regenerate the plan.");
+  if (plan.auditBudget !== undefined &&
+      digest(plan.auditBudget) !== digest(auditBudget(plan.policy, plan.scopes, source.entries.length, plan.auditBudget?.estimate))) {
+    fail("Inconsistent audit budget. Regenerate the plan.");
+  }
   if (verifyDatabase && plan.database && databaseSnapshot(plan.database.root).fingerprint !== plan.database.fingerprint) fail("Stale offline database; regenerate the plan.");
   for (const id of Object.keys(ROLES)) if (digest(providerLock(plan.target, plan.surface, id)) !== digest(plan.providers[id].lock)) fail("Stale provider adapter.");
   return source;
@@ -381,7 +411,10 @@ export function reuseResult(plan, previousPlan, result, approval) {
   if (result.kind !== "security-result" || result.schemaVersion !== 1 || result.state !== "complete" ||
       !plan.required.includes(result.provider) || result.sourceFingerprint !== previousPlan.sourceFingerprint ||
       plan.target !== previousPlan.target || result.planDigest !== previousPlan.integrity || plan.sourceFingerprint !== previousPlan.sourceFingerprint || plan.policyDigest !== previousPlan.policyDigest || digest(plan.scopes) !== digest(previousPlan.scopes) || digest(plan.providers[result.provider]?.lock) !== digest(previousPlan.providers[result.provider]?.lock) || plan.outputRoot !== previousPlan.outputRoot) fail("Prior evidence is not compatible with this plan.");
-  if (result.provider === "cloudflare") verifiedLedger(previousPlan, result);
+  if (result.provider === "cloudflare") {
+    if (digest(plan.auditBudget ?? null) !== digest(previousPlan.auditBudget ?? null)) fail("Changed audit budget. Plan and review a new audit.");
+    verifiedLedger(previousPlan, result);
+  }
   if (result.provider === "cloudflare" && result.crossEnvironment &&
       (!plan.sourceIdentity?.commit || plan.sourceIdentity.commit !== result.crossEnvironment.commit)) fail("Cross-environment commit mismatch.");
   if (result.provider === "osv") {
@@ -486,6 +519,7 @@ export function diagnose(plan, previous, currentEvidence = {}, previousEvidence 
     files: fileChanges(previous, source),
     target: previous.target !== plan.target, output: previous.outputRoot !== plan.outputRoot,
     scopes: changed(previous.scopes, plan.scopes), policy: previous.policyDigest !== plan.policyDigest,
+    auditBudget: changed(previous.auditBudget, plan.auditBudget),
     configuration: changed([previous.surface, previous.trigger, previous.capabilities], [plan.surface, plan.trigger, plan.capabilities]),
     cloudflareLock: changed(previous.providers.cloudflare.lock, plan.providers.cloudflare.lock),
     osvLock: changed(previous.providers.osv.lock, plan.providers.osv.lock),
@@ -506,4 +540,53 @@ export function diagnose(plan, previous, currentEvidence = {}, previousEvidence 
   return { diagnosticOnly: true, changes, prior, current, linkedCode,
     reviewScopeAgain: plan.integrity !== previous.integrity && prior.scopeRecords > 0 &&
       (current.pendingExclusions !== 0 || current.missingRequired !== 0) };
+}
+
+// Compare only normalized, sealed records. A rejected import may still describe a completed run.
+export function auditStats(records) {
+  if (!records.length) fail("Pass one --record per audit.");
+  const groups = new Map(), seen = new Set();
+  let missingUsage = 0;
+  for (const record of records) {
+    checkSeal(record);
+    const rejected = record.kind === "cloudflare-rejection";
+    if (!rejected && !(record.kind === "security-result" && record.provider === "cloudflare")) fail("Expected a Cloudflare record.");
+    const id = record.reportDigest ?? record.integrity;
+    if (seen.has(id)) fail("Duplicate audit report.");
+    seen.add(id);
+    const usage = record.usage;
+    if (!usage) { missingUsage++; continue; }
+    const metric = value => nonnegative(value) ? value : null;
+    const size = { profile: ["standard", "deep"].includes(usage.profile) ? usage.profile : null,
+      full: typeof record.auditBudget?.full === "boolean" ? record.auditBudget.full : null,
+      files: metric(usage.fileCount), units: metric(usage.units),
+      maxSeconds: metric(record.auditBudget?.maxSeconds), callLimit: metric(usage.callLimit),
+      approvedAdditionalCostYen: metric(record.auditBudget?.estimate?.approvedAdditionalCostYen) };
+    const key = JSON.stringify(size);
+    if (!groups.has(key)) groups.set(key, { ...size, runs: 0, completed: 0, interrupted: 0, unknown: 0,
+      rejected: 0, limits: { time: 0, calls: 0, cost: 0 }, seconds: [], calls: [], retries: [], additionalCostYen: [] });
+    const group = groups.get(key);
+    group.runs++;
+    if (rejected) group.rejected++;
+    let limited = false;
+    for (const reason of Object.keys(group.limits)) {
+      if (usage.stopped === reason || record.reasons?.includes("budget_" + reason)) {
+        group.limits[reason]++;
+        limited = true;
+      }
+    }
+    if (limited || usage.stopped === "other") group.interrupted++;
+    else if (record.execution === "reported_complete") group.completed++;
+    else group.unknown++;
+    group.seconds.push(Number.isFinite(usage.seconds) && usage.seconds >= 0 ? usage.seconds : null);
+    group.calls.push(usage.counts ? metric(usage.agentInvocations) : null);
+    group.retries.push(metric(usage.counts?.retries));
+    group.additionalCostYen.push(metric(usage.additionalCostYen));
+  }
+  for (const group of groups.values()) {
+    const known = group.runs - group.unknown;
+    group.completionRate = known ? group.completed / known : null;
+    group.callLimitStopRate = known ? group.limits.calls / known : null;
+  }
+  return { missingUsage, groups: [...groups.values()] };
 }
