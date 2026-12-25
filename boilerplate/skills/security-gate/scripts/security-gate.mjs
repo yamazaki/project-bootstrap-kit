@@ -4,19 +4,20 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { acceptFindings, auditStats, createPlan, diagnose, preflight, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
 import { installProvider } from "./install.mjs";
-import { monitorAudit } from "./audit-run.mjs";
+import { monitorAudit, readiness } from "./audit-run.mjs";
 import { checkCloudflare, importCloudflare, importOsv, noDependencies, runOsv } from "./providers.mjs";
 
 export async function main(argv) {
   if (!argv.length || ["help", "--help"].includes(argv[0])) {
-    console.log("Commands: plan, preflight, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
+    console.log("Commands: plan, readiness, preflight, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
     return;
   }
   const command = argv.shift(); const args = {}; const repeated = new Set(["scope", "input", "finding", "record"]);
   const evidenceKeys = ["cloudflare-receipt", "cloudflare-result", "osv-result", "decisions"];
   const options = {
     "audit-stats": ["record"],
-    plan: ["estimate", "target", "ai-surface", "trigger", "output-root", "network", "scope", "input", "capabilities", "database-root", "database-at"],
+    readiness: ["plan", "request"],
+    plan: ["audit-role", "request", "estimate", "target", "ai-surface", "trigger", "output-root", "network", "scope", "input", "capabilities", "database-root", "database-at"],
     preflight: ["plan"],
     install: ["plan", "approve-plan", "provider"],
     "run-osv": ["plan", "approve-plan", "database-root", "database-at"],
@@ -31,7 +32,7 @@ export async function main(argv) {
     diagnose: ["plan", "previous-plan", ...evidenceKeys, ...evidenceKeys.map(key => "previous-" + key)],
   };
   if (!options[command]) fail("Unknown security command; use --help.");
-  const allowed = new Set(["diagnose", "audit-stats", "start-audit", "check-cloudflare"].includes(command) ? options[command] : [...options[command], "save"]);
+  const allowed = new Set(["readiness", "diagnose", "audit-stats", "start-audit", "check-cloudflare"].includes(command) ? options[command] : [...options[command], "save"]);
   for (let i = 0; i < argv.length; i += 2) {
     const key = argv[i]?.replace(/^--/u, "");
     if (!argv[i]?.startsWith("--") || !allowed.has(key) || argv[i + 1] === undefined || argv[i + 1].startsWith("--") || (args[key] !== undefined && !repeated.has(key))) fail("Unknown, duplicate, or missing option.");
@@ -39,11 +40,14 @@ export async function main(argv) {
   }
   let value;
   if (command === "audit-stats") value = auditStats((args.record ?? []).map(file => json(path.resolve(file))));
-  else if (command === "plan") value = createPlan({ estimate: args.estimate ? json(path.resolve(args.estimate)) : null, target: args.target, surface: args["ai-surface"], trigger: args.trigger, scopes: args.scope, outputRoot: args["output-root"], network: args.network, inputs: args.input, capabilities: args.capabilities ? json(path.resolve(args.capabilities)) : {}, databaseRoot: args["database-root"], databaseAt: args["database-at"] });
-  else {
+  else if (command === "plan") {
+    if (args.request && (args.scope || args.estimate || args["audit-role"])) fail("The request supplies scope, estimate and execution role.");
+    value = createPlan({ auditRole: args["audit-role"], request: args.request ? json(path.resolve(args.request)) : undefined, estimate: args.estimate ? json(path.resolve(args.estimate)) : null, target: args.target, surface: args["ai-surface"], trigger: args.trigger, scopes: args.scope, outputRoot: args["output-root"], network: args.network, inputs: args.input, capabilities: args.capabilities ? json(path.resolve(args.capabilities)) : {}, databaseRoot: args["database-root"], databaseAt: args["database-at"] });
+  } else {
     if (!args.plan) fail("Missing --plan.");
     const plan = json(path.resolve(args.plan)); const approval = args["approve-plan"];
-    if (command === "preflight") value = preflight(plan);
+    if (command === "readiness") value = readiness(plan, args.request ? json(path.resolve(args.request)) : undefined);
+    else if (command === "preflight") value = preflight(plan);
     else if (command === "install") value = await installProvider(plan, args.provider, approval);
     else if (command === "run-osv") value = runOsv(plan, approval, { databaseRoot: args["database-root"], databaseAt: args["database-at"] });
     else if (command === "import-osv") value = importOsv(plan, args.report, approval);
@@ -69,7 +73,7 @@ export async function main(argv) {
         ? diagnose(plan, json(path.resolve(args["previous-plan"] ?? "")), current, evidence("previous-"))
         : evaluate(plan, current, new Date(), current.decisions, current.receipt);
     }
-    else fail("Commands: plan, preflight, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
+    else fail("Commands: plan, readiness, preflight, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
   }
   if (args.save) {
     const destination = path.resolve(args.save); const parent = fs.realpathSync(path.dirname(destination));

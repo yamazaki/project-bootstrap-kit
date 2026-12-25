@@ -248,8 +248,10 @@ function inspectCloudflare(plan, dir, approval, runDigest, checkOnly) {
       receipt.execution = "incomplete_or_unknown";
     }
   }
-  if (plan.capabilities.independentAgents !== true) reasons.push("independent_agent_capability");
-  if (plan.capabilities.skillRecognized !== true) reasons.push("skill_recognition_capability");
+  const receiver = plan.auditRole === "receive-static" && portable && !checkOnly;
+  if ((plan.auditRole === "receive-static" && !receiver) || (plan.auditRole === "execute-static" && !checkOnly)) reasons.push("wrong_audit_role");
+  if (!receiver && plan.capabilities.independentAgents !== true) reasons.push("independent_agent_capability");
+  if (!receiver && plan.capabilities.skillRecognized !== true) reasons.push("skill_recognition_capability");
   if (metadata.execution_policy !== "sandboxed-source-and-local-only") reasons.push("execution_policy");
   if (metadata.target_execution_performed !== false && plan.capabilities.sandbox !== true) reasons.push("sandbox_capability");
   if (invalid) reject(Object.values(receipt.validators).includes("error") ? "verification_failed" : "invalid_format");

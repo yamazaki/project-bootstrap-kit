@@ -4,6 +4,12 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.22.0 外部静的監査の役割分担
+
+development の依頼側・実行側で security-gate 一式と SECURITY_ASSURANCE.md を更新する。各 surface で通常の state scan / plan、固有変更の確認、apply、再 scan を行う。state なしの場合は同じ範囲を手動統合する。方針 JSON、provider、profile の変更は不要。
+
+両側の更新後、受領専用なら plan --audit-role receive-static で新規計画を作り、承認済み preflight を実行側の plan --request に渡す。実行側の能力は実測して指定する。手順は security-gate の references/commands.md を参照。役割指定を省いた従来方式も利用できる。旧版と混在する場合は分担方式を開始しない。変更前の計画、判断、原本はそのまま保管し、新しい役割への書き換えやコード監査結果の転用をしない。復旧時は対応する文書・skill・state・baseline を同時に戻す。
+
 ## v0.21.0 コード監査の開始判定と実測
 
 development の各 surface で security-gate 一式（新規 scripts/audit-run.mjs を含む）と SECURITY_ASSURANCE.md を通常の state scan / plan で確認し、固有変更を保持して apply、再 scan する。state なしの既導入先は同じ範囲を手動統合する。方針 JSON と profile の再導入は不要。

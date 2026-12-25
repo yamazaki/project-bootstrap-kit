@@ -13,3 +13,5 @@ scope、owner、private出力先、network / DB、予算・時間を確定し、
 tool更新時はpin、取得origin、license、raw JSON / validator互換性を確認し、両profileの旧version snapshotとversionを更新する。runtime toolをbootstrap stateに登録しない。rollbackではkit側のfile / adoption / state / baselineを同じ退避点へ戻し、runtimeはplanで作った領域だけを扱う。未修正findingと履歴は保全する。
 
 public配布前には更新したexact export manifestから生成したcandidateで自己検証・全公開testを行う。実監査の未確認条件は残riskとして受入記録へ残す。公開操作、tag、release、deployは別承認。
+
+外部静的監査では受領側の plan --audit-role receive-static、preflight、実行側の plan --request を順に使う。各側で readiness を確認し、親の実測と別経路の識別値を保持する。役割を指定しない従来運用と混在させない。操作例は配布する commands.md の Delegating a static audit を参照する。

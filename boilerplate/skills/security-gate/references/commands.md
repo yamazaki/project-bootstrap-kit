@@ -11,11 +11,42 @@ node <skill>/scripts/security-gate.mjs run-osv --plan <external-plan.json> --app
 node <skill>/scripts/security-gate.mjs gate --plan <external-plan.json> --osv-result <external-osv-result.json> --cloudflare-result <external-cloudflare-result.json>
 ```
 
+## Delegating a static audit
+
+Use this optional workflow when a developer receives a separate auditor's work. Both sides need the updated gate, matching source and policy, and the verified pinned bundle for validation. The receiver needs no reviewer sessions or skill recognition. The executor needs both. Neither role permits running target code. Keep the original combined workflow below for other cases.
+
+1. The auditor estimates the campaign including final checks. The owner reviews scope, recipient, transfer conditions and spending. The developer enters the agreed estimate once. Keep all local paths private. Use the actual surface and trigger on each side.
+2. The receiver runs the following commands. Install missing tools with approval as above and repeat readiness. Resolve all issues before handoff.
+
+```text
+node <skill>/scripts/security-gate.mjs plan --audit-role receive-static --target <project> --ai-surface codex --trigger release --output-root <private> --estimate <estimate.json> --save <private>/receive.json
+node <skill>/scripts/security-gate.mjs readiness --plan <private>/receive.json
+node <skill>/scripts/security-gate.mjs preflight --plan <private>/receive.json --save <private>/request.json
+```
+
+3. Transfer only the reviewed request through the authorized private channel alongside access to the approved revision. Both parties review required and excluded IDs in the matching policy. The executor checks the request against the actual authorization before reading the requested scope. The request supplies the estimate and scope. The local plan recomputes the snapshot, policy and tool identity.
+
+```text
+node <skill>/scripts/security-gate.mjs plan --request <request.json> --target <checkout> --ai-surface codex --trigger release --output-root <private> --capabilities <observed.json> --save <private>/execute.json
+node <skill>/scripts/security-gate.mjs readiness --plan <private>/execute.json --request <request.json>
+```
+
+4. Continue at step 3 below with mode static. Use the same request for start-audit. The executor runs check-cloudflare. Only the receiver imports against the original receiving plan. Obtain the parent digest independently. Never send either entire plan. An extra manifest or ZIP is optional.
+5. To avoid retyping measurements, after finishing all review phases and observing the stated policy and absence of target execution, the parent can replace the ordinary finish event with this one.
+
+```json
+{"event":"finish","generateMetadata":true,"target_execution_performed":false,"execution_policy":"sandboxed-source-and-local-only"}
+```
+
+This writes run-metadata.json once after a complete static run. An optional details object accepts commit and dirty observations. Preserve further provider details privately or use the ordinary manual finish for additional metadata. Keep the parent digest separately. A failed write or incomplete run requires investigation. Never overwrite an original.
+
+Readiness is advisory. Review owner/action pairs, then verify authority and provenance separately. The gate includes assessment and actions alongside the original blocking reasons. Unknown runtime validation requires direct review. Use diagnose.reviewReasons to group changed conditions and plan-bound decisions for the owner. No approval transfers automatically.
+
 ## Starting and checking a code audit
 
 Use a trusted coordinator outside the target. It must verify human approval, separate reviewer sessions and actual skill recognition against private records. Neither a statement in the report nor a digest authenticates those records. A count of working directories is insufficient.
 
-1. Use a full Git worktree with a committed HEAD. Obtain the expected full commit ID from the approved request before inspecting the executing checkout. A clean working tree alone is insufficient. Check any dirty or untracked files explicitly. Generate a plan with `--estimate` and `--capabilities` on each side. Install the verified tool before starting.
+1. Use a full Git worktree with a committed HEAD. Obtain the expected full commit ID from the approved request before inspecting the executing checkout. A clean working tree alone is insufficient. Check any dirty or untracked files explicitly. For the combined workflow generate a plan with `--estimate` and `--capabilities` on each side. Install the verified tool before starting.
 2. On the requesting side run `preflight --plan <receiving-plan> --save <private-request.json>`. Review the actual snapshot, scope, exclusions, policy, approved budget and provider pin. Use the same plan and its preflight for a single checkout. For remote static review, transfer only the reviewed request through an authorized private channel and use a separate execution plan. Both sides must agree on commit, files, contents, scope members, exclusions, policy, tool and budget. Paths, modes, scope order and local plan IDs may differ.
 3. Prepare the coordinator's private authorization JSON. Use the executing plan's integrity for planDigest and the reviewed request's integrity for requestDigest. Reference actual approvals and capability observations. For local target execution use mode sandbox with sandboxRef and verified sandbox capabilities. A reference cannot replace verification.
 
@@ -91,7 +122,7 @@ Triggers: `start / change / dependencies / milestone / release / incident`. Repe
 
 Dependency inputs are discovered from common lockfile names. Repeat `--input <relative-file>` to select supported SBOMs or additional files explicitly. Inputs must be in the snapshot. OSV emits JSON with all packages under an empty config override to avoid silently inheriting project ignores. Version 2.7.0: exit 0 clean, 1 vulnerabilities, 127 generic error, 128 no packages, 129 API failure, 130 invalid config. Only 0/1 and consistent valid nonempty inventory are accepted. An unsupported dependency/no input is not a clean scan: document applicability or an alternate reviewed check outside this automatic gate; it stays blocked here.
 
-For Cloudflare, pass `--capabilities <external-json>` to `plan` after verifying actual capabilities. Its object uses `skillRecognized`, `independentAgents`, and `sandbox` booleans. These are recorded observations by the coordinator, never an implementation of isolation or proof of independence. A source-only run can use `sandbox=false`, provided metadata explicitly declares no target execution. Otherwise missing sandbox blocks import.
+For Cloudflare execution, pass `--capabilities <external-json>` to `plan` after verifying actual capabilities. Its object uses `skillRecognized`, `independentAgents`, and `sandbox` booleans. These are recorded observations by the coordinator, never an implementation of isolation or proof of independence. A source-only run can use `sandbox=false`, provided metadata explicitly declares no target execution. Otherwise missing sandbox blocks import.
 
 The `--save` path must also be inside the selected private output root, including after resolving its parent. The output directory must exist, be separate from the repository and its ancestors, and have private permissions (0700 on POSIX). Outputs are exclusively created, not overwritten. Plan flags authorize nothing by themselves: the calling agent must have actual human consent. A mutation plan expires after 24 hours; changed source/policy/adapter always requires regeneration. Obtain fresh approval and repeat preflight after changing a code audit plan.
 

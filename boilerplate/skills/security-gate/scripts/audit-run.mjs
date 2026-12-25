@@ -38,6 +38,27 @@ function compatible(a, b) {
     Array.isArray(a.scopes) && digest([...a.scopes].sort()) === digest([...b.scopes].sort());
 }
 
+// Advisory only. Never infer consent or dispatch work from a readiness result.
+export function readiness(plan, request) {
+  const local = preflight(plan);
+  const issues = [];
+  const receiving = plan.auditRole === "receive-static";
+  const actor = receiving ? "receiver" : "executor";
+  const need = (owner, action) => issues.push({ owner, action });
+  if (Date.now() - Date.parse(plan.createdAt) > 24 * 3600000) need(actor, "renew_expired_plan");
+  if (!local.sourceIdentity?.commit) need(actor, "pin_git_commit");
+  if (!plan.auditBudget?.estimate || plan.auditRunVersion !== 1) need("coordinator", "create_estimated_plan");
+  if (!receiving && !local.independentAgents) need(actor, "verify_independent_sessions");
+  if (!receiving && !local.skillRecognized) need(actor, "verify_skill_recognition");
+  if (installed(plan.target, plan.surface, plan.providers.cloudflare.lock) !== "ready") need(actor, "verify_pinned_bundle");
+  if (plan.auditRole === "execute-static") {
+    if (request) checkSeal(request);
+    if (!request || request.integrity !== plan.requestDigest || !compatible(request, local)) need("coordinator", "align_request_and_checkout");
+  } else if (request) fail("Only execution plans take a static request here.");
+  return { advisoryOnly: true, role: plan.auditRole ?? "combined", issues,
+    next: issues.length ? "resolve_issues" : receiving ? "review_and_share_preflight" : "verify_authorization_before_start" };
+}
+
 // The trusted coordinator supplies references to independently reviewed records.
 // They stay outside the report. A digest alone cannot authenticate an operator.
 export function startAudit(plan, approval, expectedCommit, request, authorization) {
@@ -46,8 +67,11 @@ export function startAudit(plan, approval, expectedCommit, request, authorizatio
   const local = preflight(plan);
   if (!expectedCommit || expectedCommit !== local.sourceIdentity?.commit) fail("expected_commit_mismatch");
   checkSeal(request);
+  const delegated = request.auditRole === "receive-static" && local.auditRole === "execute-static" &&
+    request.integrity === local.requestDigest && authorization?.mode === "static";
+  if ((local.auditRole || request.auditRole) && !delegated) fail("static_role_or_request_mismatch");
   if (request.kind !== local.kind || !compatible(request, local) || !hash(request.planDigest) ||
-      request.independentAgents !== true || request.skillRecognized !== true) fail("request_preflight_mismatch");
+      (!delegated && (request.independentAgents !== true || request.skillRecognized !== true))) fail("request_preflight_mismatch");
   if (!local.independentAgents || !local.skillRecognized ||
       installed(plan.target, plan.surface, plan.providers.cloudflare.lock) !== "ready") fail("missing_capability_or_tool");
   if (authorization?.planDigest !== plan.integrity || authorization.requestDigest !== request.integrity ||
@@ -122,6 +146,13 @@ function separated(rows, ticket) {
 export function verifyAuditRun(plan, metadata, local, execution, ticket, run, trustedDigest, root, reasons) {
   try { checkSeal(execution); checkSeal(ticket); checkSeal(run); }
   catch { reasons.push("missing_or_invalid_run_evidence"); return null; }
+  if (local.auditRole || execution.auditRole) {
+    const validRequest = local.auditRole === "receive-static" ? local.integrity : local.requestDigest;
+    if (execution.auditRole !== "execute-static" || execution.requestDigest !== validRequest ||
+        ticket.requestDigest !== validRequest || ticket.mode !== "static" ||
+        (local.auditRole === "receive-static") === (execution.planDigest === local.planDigest) ||
+        !local.auditRole) reasons.push("static_role_or_request_mismatch");
+  }
   const trusted = hash(trustedDigest) && trustedDigest === run.integrity;
   if (!trusted) reasons.push("unconfirmed_parent_record");
   if (ticket.kind !== "audit-ticket-v1" || run.kind !== "audit-run-v1" || !label(ticket.runId) ||
@@ -174,6 +205,20 @@ export function verifyAuditRun(plan, metadata, local, execution, ticket, run, tr
   return trusted && validWall && validMono ? ms / 1000 : null;
 }
 
+// Only an explicit observation at finish permits generating static metadata.
+export function staticMetadata(plan, ticket, run) {
+  if (ticket.mode !== "static" || run.status !== "complete" || ticket.planDigest !== plan.integrity ||
+      run.ticketDigest !== ticket.integrity) fail("Cannot finalize static metadata.");
+  return { run_status: run.status, completed_at: run.completedAt, source_ref: ticket.sourceFingerprint,
+    target: plan.target, profile: plan.auditBudget.estimate.profile, scope_paths: plan.scopes,
+    execution_policy: "sandboxed-source-and-local-only", target_execution_performed: false,
+    budget: plan.auditBudget.maxAgentInvocations, agent_invocations: run.attempts.length,
+    duration_seconds: Math.ceil(run.elapsedMs / 1000), audit_plan_digest: ticket.planDigest,
+    source_identity_digest: ticket.preflightDigest, audit_ticket_digest: ticket.integrity,
+    additional_cost_yen: run.attempts.reduce((sum, a) => sum + a.costYen, 0),
+    attempts: run.attempts.map(({ outcome, retry }) => ({ outcome, retry })) };
+}
+
 // A single process owns the monotonic clock. EOF and interruption cannot resume a ticket.
 export function monitorAudit(plan, approval, expected, request, authorization, directory) {
   const session = startAudit(plan, approval, expected, request, authorization);
@@ -187,7 +232,7 @@ export function monitorAudit(plan, approval, expected, request, authorization, d
   let closed = false;
   const interrupt = () => close("interrupted");
   const timer = setTimeout(() => close("time"), Math.max(0, plan.auditBudget.maxSeconds * 1000 - (Date.now() - utc(session.ticket.startedAt))));
-  function close(reason) {
+  function close(reason, generate = false, details = {}) {
     if (closed) return;
     closed = true;
     clearTimeout(timer);
@@ -195,6 +240,10 @@ export function monitorAudit(plan, approval, expected, request, authorization, d
     input.close();
     const run = session.finish(root, reason);
     writeExclusive(root, "audit-run.json", run);
+    if (generate && run.status === "complete") {
+      try { writeExclusive(root, "run-metadata.json", { ...details, ...staticMetadata(plan, session.ticket, run) }); }
+      catch { process.exitCode = 1; emit({ status: "metadata_write_failed" }); return; }
+    }
     emit({ status: run.status, stopReason: run.stopReason, runDigest: run.integrity,
       completed_at: run.completedAt, duration_seconds: Math.ceil(run.elapsedMs / 1000) });
     if (run.status !== "complete") process.exitCode = 2;
@@ -205,7 +254,15 @@ export function monitorAudit(plan, approval, expected, request, authorization, d
     if (closed) return;
     let row;
     try { row = JSON.parse(line); } catch { close("invalid_event"); return; }
-    if (row?.event === "finish") return close(null);
+    if (row?.event === "finish") {
+      if (row.generateMetadata === true && (session.ticket.mode !== "static" || row.target_execution_performed !== false ||
+          row.execution_policy !== "sandboxed-source-and-local-only")) return close("missing_static_observation");
+      if (row.generateMetadata === true && row.details !== undefined &&
+          (!row.details || typeof row.details !== "object" || Array.isArray(row.details) ||
+           Object.keys(row.details).some(key => !["commit", "dirty"].includes(key)) ||
+           (row.details.commit !== undefined && row.details.commit !== session.ticket.expectedCommit))) return close("invalid_details");
+      return close(null, row.generateMetadata === true, row.details);
+    }
     if (row?.event === "stop") return close(["time", "calls", "cost"].includes(row.reason) ? row.reason : "other");
     try { emit({ accepted: true, ...session.event(row) }); }
     catch (error) { close(error instanceof WorkflowError ? error.message : "invalid_event"); }

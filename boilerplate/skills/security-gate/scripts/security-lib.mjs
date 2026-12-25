@@ -220,7 +220,15 @@ function auditBudget(policy, scopes, fileCount, estimate = null) {
   return { full, fileCount, maxSeconds, maxAgentInvocations, maxAdditionalCostYen, estimate };
 }
 
-export function createPlan({ target, surface, trigger, scopes = ["."], outputRoot, network = "offline", inputs, capabilities = {}, estimate, databaseRoot, databaseAt }, now = new Date()) {
+export function createPlan({ target, surface, trigger, scopes = ["."], outputRoot, network = "offline", inputs, capabilities = {}, estimate, auditRole, request, databaseRoot, databaseAt }, now = new Date()) {
+  if (request !== undefined) {
+    checkSeal(request);
+    if (auditRole || estimate || request.kind !== "source-preflight-v1" || request.auditRole !== "receive-static" ||
+        request.auditRunVersion !== 1 || !request.auditBudget?.estimate || !Array.isArray(request.scopes)) fail("Invalid static request or conflicting plan options.");
+    auditRole = "execute-static";
+    estimate = request.auditBudget.estimate;
+    scopes = request.scopes;
+  } else if (auditRole !== undefined && auditRole !== "receive-static") fail("Use receive-static or supply a reviewed --request.");
   target = fs.realpathSync(target);
   outputRoot = fs.realpathSync(outputRoot);
   if (inside(target, outputRoot) || inside(outputRoot, target)) fail("Choose a separate existing private output directory outside the target (not its ancestor).");
@@ -228,6 +236,7 @@ export function createPlan({ target, surface, trigger, scopes = ["."], outputRoo
   if (!TRIGGERS.includes(trigger) || !["offline", "online"].includes(network)) fail("Invalid trigger or network mode.");
   skillRoots(target, surface);
   const policy = loadPolicy(target);
+  if (request) for (const scope of scopes) if (scope !== ".") safePath(target, scope);
   const source = snapshot(target, scopes);
   const locks = Object.fromEntries(Object.keys(ROLES).map((id) => [id, providerLock(target, surface, id)]));
   const dependencies = inputs ?? source.entries.filter((entry) => INPUTS.has(path.basename(entry.path))).map((entry) => entry.path);
@@ -237,6 +246,7 @@ export function createPlan({ target, surface, trigger, scopes = ["."], outputRoo
     target, surface, trigger, scopes, outputRoot, network, policy, policyDigest: digest(policy), sourceFingerprint: source.fingerprint,
     sourceIdentity: sourceIdentity(target, source),
     auditRunVersion: 1,
+    ...(auditRole ? { auditRole, ...(request ? { requestDigest: request.integrity } : {}) } : {}),
     auditBudget: auditBudget(policy, scopes, source.entries.length, estimate),
     inputs: [...new Set(dependencies)].sort(), inputHashes: Object.fromEntries(dependencies.map((file) => [file, digest(readFile(safePath(target, file)))])),
     providers: Object.fromEntries(Object.keys(ROLES).map((id) => [id, { lock: locks[id], state: installed(target, surface, locks[id]), profile: ROLES[id].profile }])),
@@ -254,6 +264,7 @@ export function preflight(plan) {
   return seal({
     ...(plan.auditRunVersion === 1 ? { auditRunVersion: 1, policyDigest: plan.policyDigest,
       toolDigest: digest(plan.providers.cloudflare.lock) } : {}),
+    ...(plan.auditRole ? { auditRole: plan.auditRole, ...(plan.requestDigest ? { requestDigest: plan.requestDigest } : {}) } : {}),
     kind: "source-preflight-v1", sourceIdentity: plan.sourceIdentity ?? null,
     scopes: plan.scopes, excludedSegments: [...OMIT], excludedSkills: [".agents/skills/security-audit", ".claude/skills/security-audit"],
     method: "sha256-canonical-sorted-path-mode-sha256-v1", sourceFingerprint: plan.sourceFingerprint,
@@ -277,6 +288,9 @@ function validateSource(plan, approval, now, verifyDatabase) {
   const source = snapshot(plan.target, plan.scopes);
   if (digest(plan.policy) !== plan.policyDigest || digest(loadPolicy(plan.target)) !== plan.policyDigest || source.fingerprint !== plan.sourceFingerprint ||
       (plan.sourceIdentity && digest(sourceIdentity(plan.target, source)) !== digest(plan.sourceIdentity))) fail("Stale source/policy; regenerate the plan.");
+  if (plan.auditRole !== undefined && (plan.auditRunVersion !== 1 ||
+      !["receive-static", "execute-static"].includes(plan.auditRole) ||
+      (plan.auditRole === "execute-static" ? !/^[a-f0-9]{64}$/u.test(plan.requestDigest ?? "") : plan.requestDigest !== undefined))) fail("Invalid audit role binding.");
   if (plan.auditRunVersion !== undefined && (plan.auditRunVersion !== 1 || !plan.auditBudget)) fail("Unsupported audit run contract.");
   if (plan.auditBudget !== undefined &&
       digest(plan.auditBudget) !== digest(auditBudget(plan.policy, plan.scopes, source.entries.length, plan.auditBudget?.estimate))) {
@@ -347,7 +361,29 @@ function assessCoverage(plan, result, decisions, now, blocked, review) {
 
 export function evaluate(plan, runs, now = new Date(), decisions = [], receipt) {
   validatePlan(plan, undefined, now);
-  return assessEvidence(plan, runs, now, decisions, receipt);
+  const report = assessEvidence(plan, runs, now, decisions, receipt);
+  const code = ["accepted", "pending_validation"].includes(report.cloudflareStatus) ? runs.cloudflare : null;
+  const unresolved = code?.findings.filter(item => item.verdict === "needs_validation").length ?? null;
+  const budgetIssues = ["budget_time", "budget_calls", "budget_cost", "measurement_unverified", "clock_mismatch",
+    "duration_mismatch", "parent_cost_mismatch", "parent_attempt_mismatch", "missing_estimate"]
+    .filter(reason => receipt?.reasons?.includes(reason));
+  const actions = [];
+  if (!code) actions.push({ owner: "coordinator", action: receipt ? "inspect_rejection" : "obtain_valid_audit" });
+  if (report.blocked.some(r => r.startsWith("osv:"))) actions.push({ owner: "developer", action: "resolve_dependency_check" });
+  if (report.coverage?.missingRequired || code?.coverageGaps?.length) actions.push({ owner: "auditor", action: "complete_coverage" });
+  if (unresolved) actions.push({ owner: "developer", action: "validate_findings" });
+  if (budgetIssues.length) actions.push({ owner: "coordinator", action: "review_limits_and_measurements" });
+  if (report.review.length) actions.push({ owner: "owner", action: "review_decisions" });
+  if (report.blocked.some(r => r.startsWith("Release requires"))) actions.push({ owner: "auditor", action: "audit_full_target" });
+  if (report.blocked.some(r => r.startsWith("cloudflare:") && code)) actions.push({ owner: "developer", action: "resolve_code_blockers" });
+  return { ...report, actions, assessment: {
+    audit: report.cloudflareStatus, coverage: report.coverage, needsValidation: unresolved,
+    runtimeValidation: "unknown", evidence: reasonCounts(report.blocked),
+    environment: { role: plan.auditRole ?? "combined", independentAgents: plan.capabilities?.independentAgents === true,
+      skillRecognized: plan.capabilities?.skillRecognized === true, sandbox: plan.capabilities?.sandbox === true },
+    budgetIssues, usage: code?.usage ?? null,
+    ownerReviewItems: report.review.length,
+  } };
 }
 
 // Also used for historical evidence. Only evaluate() validates the live target.
@@ -427,6 +463,7 @@ export function reuseResult(plan, previousPlan, result, approval) {
       !plan.required.includes(result.provider) || result.sourceFingerprint !== previousPlan.sourceFingerprint ||
       plan.target !== previousPlan.target || result.planDigest !== previousPlan.integrity || plan.sourceFingerprint !== previousPlan.sourceFingerprint || plan.policyDigest !== previousPlan.policyDigest || digest(plan.scopes) !== digest(previousPlan.scopes) || digest(plan.providers[result.provider]?.lock) !== digest(previousPlan.providers[result.provider]?.lock) || plan.outputRoot !== previousPlan.outputRoot) fail("Prior evidence is not compatible with this plan.");
   if (result.provider === "cloudflare") {
+    if (plan.auditRole !== previousPlan.auditRole || plan.requestDigest !== previousPlan.requestDigest) fail("Incompatible audit roles.");
     if (plan.auditRunVersion !== previousPlan.auditRunVersion || (plan.auditRunVersion && !result.runDigest)) fail("Incompatible audit run evidence.");
     if (digest(plan.auditBudget ?? null) !== digest(previousPlan.auditBudget ?? null)) fail("Changed audit budget. Plan and review a new audit.");
     verifiedLedger(previousPlan, result);
@@ -536,6 +573,9 @@ export function diagnose(plan, previous, currentEvidence = {}, previousEvidence 
     target: previous.target !== plan.target, output: previous.outputRoot !== plan.outputRoot,
     scopes: changed(previous.scopes, plan.scopes), policy: previous.policyDigest !== plan.policyDigest,
     auditBudget: changed(previous.auditBudget, plan.auditBudget), auditRunVersion: changed(previous.auditRunVersion, plan.auditRunVersion),
+    auditRole: changed(previous.auditRole, plan.auditRole),
+    requiredCoverage: changed(previous.policy.requiredCoverageIds, plan.policy.requiredCoverageIds),
+    exclusions: changed(previous.policy.outOfScopeIds, plan.policy.outOfScopeIds),
     configuration: changed([previous.surface, previous.trigger, previous.capabilities], [plan.surface, plan.trigger, plan.capabilities]),
     cloudflareLock: changed(previous.providers.cloudflare.lock, plan.providers.cloudflare.lock),
     osvLock: changed(previous.providers.osv.lock, plan.providers.osv.lock),
@@ -553,7 +593,9 @@ export function diagnose(plan, previous, currentEvidence = {}, previousEvidence 
     priorCode.planDigest === previous.integrity && code.planDigest === plan.integrity &&
     seal({ ...priorCode, planDigest: plan.integrity, reusedFromPlan: previous.integrity }).integrity === code.integrity &&
     seal(code).integrity === code.integrity && seal(priorCode).integrity === priorCode.integrity;
-  return { diagnosticOnly: true, changes, prior, current, linkedCode,
+  const reviewReasons = Object.keys(changes).filter(k => changes[k] === true);
+  if (plan.integrity !== previous.integrity && prior.scopeRecords) reviewReasons.push("decisions_bound_to_previous_plan");
+  return { diagnosticOnly: true, changes, prior, current, linkedCode, reviewReasons,
     reviewScopeAgain: plan.integrity !== previous.integrity && prior.scopeRecords > 0 &&
       (current.pendingExclusions !== 0 || current.missingRequired !== 0) };
 }

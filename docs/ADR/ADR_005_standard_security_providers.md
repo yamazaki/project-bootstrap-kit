@@ -19,3 +19,7 @@ Cloudflareは固定commitの完全bundleとlicenseをfile別Git blob hashで検�
 監査providerと実行基盤を別軸として扱う。CloudflareとOSVの役割はAI製品によって変えず、動的検証の候補は現在の担当と利用可能な環境へ合わせる。projectで受入済みの隔離環境を優先し、ない場合はCodexにCodex Cloud、Claude CodeにClaudeのcloud sessionと専用VM・コンテナ・CIを提示する。他社Cloudは利用者が選んだ追加候補とし、Codex契約を全利用者の前提にしない。
 
 Cloudやbuilt-in sandbox自体を安全要件の達成とみなさず、対象側の制限を実測する。Claudeの経路は公式仕様に基づく案内として採用するが実動作の受入とは分離する。個人専用の環境名・task ID・fixture runnerは配布しない。詳細はSPEC_009と配布skillの実行環境referenceを正本とする。
+
+## 追補 2026-12-25 静的監査の役割
+
+受領者の担当起動能力から実行者の独立性は判断できない。別計画の静的監査で明示的に分担するときに限り、担当の分離とスキル認識は実行側に求める。受領側での固定検査器、方針、原本と信頼経路の照合を維持する。従来方式の条件は変更しない。

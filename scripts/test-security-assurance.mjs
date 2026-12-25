@@ -7,7 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { acceptFindings, auditStats, createPlan, coverageSummary, diagnose, preflight, digest, evaluate, installed, json, readFile, reuseResult, safePath, seal, validatePlan } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
 import { installProvider } from "../boilerplate/skills/security-gate/scripts/install.mjs";
-import { startAudit } from "../boilerplate/skills/security-gate/scripts/audit-run.mjs";
+import { startAudit, readiness, staticMetadata } from "../boilerplate/skills/security-gate/scripts/audit-run.mjs";
 import { checkCloudflare, importCloudflare, importOsv, noDependencies, normalizeOsv, runOsv } from "../boilerplate/skills/security-gate/scripts/providers.mjs";
 import { dryRun, apply } from "../upgrades/security-assurance/handler.mjs";
 
@@ -223,6 +223,71 @@ try {
     const legacy = seal({ ...plan, auditRunVersion: undefined });
     assert.throws(() => importCloudflare(legacy, root, legacy.integrity, run.integrity), /legacy_plan/u);
   });
+  await test("CLI shares scope and estimate once and explains missing executor capabilities", async f => {
+    const initial = await setupRun(f);
+    const cli = (...args) => spawnSync(process.execPath, [gateCli, ...args], { encoding: "utf8" });
+    const read = (...args) => {
+      const row = cli(...args);
+      assert.equal(row.status, 0, row.stderr);
+      return JSON.parse(row.stdout);
+    };
+    const base = ["plan", "--target", f.target, "--output-root", f.outputRoot, "--ai-surface", "codex", "--trigger", "change"];
+    const file = key => path.join(f.outputRoot, key);
+    const receiver = read(...base, "--audit-role", "receive-static", "--estimate", put(f.outputRoot, "estimate", initial.auditBudget.estimate),
+      "--scope", "src", "--save", file("receiver"));
+    read("preflight", "--plan", file("receiver"), "--save", file("request"));
+    const exec = read(...base, "--request", file("request"), "--save", file("exec"));
+    assert.deepEqual(exec.scopes, ["src"]);
+    assert.deepEqual(exec.auditBudget, receiver.auditBudget);
+    assert.equal(cli(...base, "--request", file("request"), "--scope", ".").status, 1);
+    const info = read("readiness", "--plan", file("exec"), "--request", file("request"));
+    assert.deepEqual(info.issues.map(i => i.action), ["verify_independent_sessions", "verify_skill_recognition"]);
+    assert.equal(info.advisoryOnly, true);
+    const report = evaluate(receiver, {});
+    assert.equal(report.assessment.needsValidation, null);
+    assert(report.actions.some(i => i.action === "obtain_valid_audit"));
+  });
+  await test("receiver without execution capabilities imports only its own static request", async f => {
+    const estimate = (await setupRun(f)).auditBudget.estimate;
+    const receiver = () => f.make({ estimate, auditRole: "receive-static", capabilities: {} });
+    const plan = receiver(), request = preflight(plan);
+    assert.deepEqual(readiness(plan).issues, []);
+    const target = path.join(f.outputRoot, "other");
+    fixtureGit(f.target, "clone", "-q", "--no-local", f.target, target);
+    const opts = { request, estimate: null, target, outputRoot: fs.mkdtempSync(path.join(f.outputRoot, "run-")) };
+    const exec = f.make(opts);
+    await installProvider(exec, "cloudflare", exec.integrity, f.fetch);
+    assert.deepEqual(readiness(exec, request).issues, []);
+    assert.deepEqual(exec.auditBudget, plan.auditBudget);
+    assert.throws(() => f.make({ ...opts, estimate }), /conflicting/u);
+    const start = (p, r, mode = "static") => startAudit(p, p.integrity, p.sourceIdentity.commit, r, { ...authorization(p, r), mode });
+    for (const key of ["independentAgents", "skillRecognized"]) {
+      const limited = f.make({ ...opts, capabilities: { ...exec.capabilities, [key]: false } });
+      assert.equal(readiness(limited, request).issues.length, 1);
+      assert.throws(() => start(limited, request), /missing_capability/u);
+    }
+    assert.throws(() => start(plan, request), /static_role/u);
+    assert.throws(() => start(exec, request, "sandbox"), /static_role/u);
+    const other = receiver();
+    assert.throws(() => start(exec, preflight(other)), /static_role/u);
+    const { root, run, ticket } = runFixture(f, exec, request);
+    put(root, "run-metadata.json", staticMetadata(exec, ticket, run));
+    assert(checkCloudflare(exec, root, exec.integrity, run.integrity).checked);
+    const receive = (p, proof = run.integrity) => importCloudflare(p, root, p.integrity, proof);
+    assert.throws(() => receive(other), /static_role/u);
+    assert.throws(() => receive(exec), /wrong_audit_role/u);
+    assert.throws(() => receive(plan, "wrong"), /unconfirmed_parent_record/u);
+    const cloudflare = receive(plan);
+    const gate = evaluate(plan, { cloudflare, osv: evidenceResult(f, plan, "osv") });
+    assert.equal(gate.state, "READY");
+    assert.equal(gate.assessment.needsValidation, 0);
+    assert.equal(gate.assessment.runtimeValidation, "unknown");
+    assert.equal(diagnose(plan, exec).changes.auditRole, true);
+    const combined = f.make({ estimate });
+    assert.throws(() => reuseResult(combined, plan, cloudflare, combined.integrity), /audit roles/u);
+    put(root, "run-metadata.json", { ...staticMetadata(exec, ticket, run), target_execution_performed: true });
+    assert.throws(() => receive(plan), /source_only_required/u);
+  });
   await test("interactive coordinator emits a ticket before dispatch and a separate digest before inspection", async f => {
     const plan = await setupRun(f), request = preflight(plan);
     const args = ["--plan", put(f.outputRoot, "plan", plan), "--approve-plan", plan.integrity];
@@ -243,14 +308,12 @@ try {
       }
       const source = cfReport(f, plan);
       for (const name of fs.readdirSync(source)) if (name !== "run-metadata.json") fs.copyFileSync(path.join(source, name), path.join(root, name));
-      child.stdin.write('{"event":"finish"}\n');
+      child.stdin.write('{"event":"finish","generateMetadata":true,"target_execution_performed":false,"execution_policy":"sandboxed-source-and-local-only"}\n');
       const done = await next();
       assert.equal(done.status, "complete");
       child.stdin.end();
       assert.equal(await exit, 0);
-      put(root, "run-metadata.json", { ...json(path.join(source, "run-metadata.json")), completed_at: done.completed_at,
-        duration_seconds: done.duration_seconds, agent_invocations: 2, attempts: attempts(2),
-        source_identity_digest: request.integrity, audit_ticket_digest: started.ticket.integrity });
+      assert.equal(json(path.join(root, "run-metadata.json")).agent_invocations, 2);
       for (const command of ["check-cloudflare", "import-cloudflare"]) {
         const result = spawnSync(process.execPath, [gateCli, command, ...args, "--report", root, "--run-digest", done.runDigest], { encoding: "utf8" });
         assert.equal(result.status, 0, result.stderr);
