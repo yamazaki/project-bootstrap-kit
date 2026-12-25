@@ -86,6 +86,7 @@
     "skills/security-gate/SKILL.md",
     "skills/security-gate/references/commands.md",
     "skills/security-gate/references/execution-environments.md",
+    "skills/security-gate/scripts/audit-run.mjs",
     "skills/security-gate/scripts/install.mjs",
     "skills/security-gate/scripts/providers.mjs",
     "skills/security-gate/scripts/security-gate.mjs",

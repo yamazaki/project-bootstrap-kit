@@ -1,8 +1,9 @@
+import { contentNames, validateContent, verifyAuditRun } from "./audit-run.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { checkSeal, coverageSummary, digest, fail, installed, installGroups, inside, json, mkdirSafe, readFile, relative, requireApproval, safePath, seal, snapshot, validatePlan, writeExclusive } from "./security-lib.mjs";
+import { preflight, checkSeal, coverageSummary, digest, fail, installed, installGroups, inside, json, mkdirSafe, readFile, relative, requireApproval, safePath, seal, snapshot, validatePlan, writeExclusive } from "./security-lib.mjs";
 
 function resultBase(plan, provider, evidence, state = "complete") {
   return { schemaVersion: 1, kind: "security-result", provider, planDigest: plan.integrity, sourceFingerprint: plan.sourceFingerprint, completedAt: new Date().toISOString(), state, findings: [], coverageGaps: [], evidence };
@@ -157,7 +158,15 @@ function auditUsage(plan, metadata, units, reasons) {
   };
 }
 
-export function importCloudflare(plan, dir, approval) {
+export function importCloudflare(plan, dir, approval, runDigest) {
+  return inspectCloudflare(plan, dir, approval, runDigest, false);
+}
+export function checkCloudflare(plan, dir, approval, runDigest) {
+  if (plan.auditRunVersion !== 1) fail("Use a new audit plan for submission checks.");
+  const result = inspectCloudflare(plan, dir, approval, runDigest, true);
+  return { checked: true, reportDigest: result.reportDigest, runDigest: result.runDigest, validators: result.validators };
+}
+function inspectCloudflare(plan, dir, approval, runDigest, checkOnly) {
   requireApproval(plan, approval);
   const lock = plan.providers.cloudflare.lock;
   if (!lock || installed(plan.target, plan.surface, lock) !== "ready") fail("Cloudflare skill is not installed and verified.");
@@ -167,6 +176,7 @@ export function importCloudflare(plan, dir, approval) {
     reasons: [], receivedAt: new Date().toISOString(),
   };
   function reject(status) {
+    if (checkOnly) fail("Cloudflare " + status + ": " + receipt.reasons.join(", "));
     const name = `cloudflare-rejection-${crypto.randomUUID()}.json`;
     const record = seal({ ...receipt, status });
     writeExclusive(plan.outputRoot, name, record);
@@ -174,7 +184,8 @@ export function importCloudflare(plan, dir, approval) {
   }
   let root;
   try { root = privateDirectory(plan, dir); } catch { receipt.reasons.push("report_unavailable"); reject("verification_failed"); }
-  const names = ["run-metadata.json", "architecture.md", "coverage-ledger.json", "findings.json", "REPORT.md", "FINDINGS-DETAIL.md", "NEEDS-VALIDATION.md"];
+  const names = ["run-metadata.json", ...contentNames];
+  if (plan.auditRunVersion) names.push("audit-ticket.json", "audit-run.json", "source-identity.json");
   const retained = [];
   for (const name of names) {
     try { retained.push(...evidence(root, [name])); } catch { receipt.reasons.push("missing_or_unsafe_" + name); }
@@ -183,20 +194,15 @@ export function importCloudflare(plan, dir, approval) {
     try { return json(safePath(root, name)); } catch { return null; }
   };
   const metadata = read("run-metadata.json");
-  const portable = metadata?.source_identity_digest !== undefined;
-  if (portable) {
+  const execution = plan.auditRunVersion || metadata?.source_identity_digest !== undefined ? read("source-identity.json") : null;
+  const portable = plan.auditRunVersion ? execution?.planDigest !== plan.integrity : metadata?.source_identity_digest !== undefined;
+  if (portable && !plan.auditRunVersion) {
     names.push("source-identity.json");
     try { retained.push(...evidence(root, ["source-identity.json"])); }
     catch { receipt.reasons.push("missing_or_unsafe_source_identity"); }
   }
   receipt.reportDigest = digest(retained.map((item) => item.digest));
-  const skillRoot = installGroups(plan.target, plan.surface, lock)[0].destination;
-  for (const [key, validator, input] of [["findings", "validate-findings.cjs", "findings.json"], ["coverage", "validate-coverage-ledger.cjs", "coverage-ledger.json"]]) {
-    if (!retained.some((item) => item.path === path.join(root, input))) continue;
-    const run = spawnSync(process.execPath, [safePath(skillRoot, validator), safePath(root, input)], { cwd: root, env: {}, encoding: "utf8", timeout: 30000, maxBuffer: 1024 * 1024 });
-    receipt.validators[key] = run.status === 0 ? "passed" : run.status === null ? "error" : "failed";
-    if (run.status !== 0) receipt.reasons.push(key + "_validator_" + receipt.validators[key]);
-  }
+  receipt.validators = validateContent(plan, root, retained.map(item => path.basename(item.path)), receipt.reasons);
   const raw = read("findings.json"), ledger = read("coverage-ledger.json");
   receipt.coverage = receipt.validators.coverage === "passed" && Array.isArray(ledger) &&
     ledger.every((unit) => typeof unit?.status === "string") ? coverageSummary(ledger) : null;
@@ -215,8 +221,9 @@ export function importCloudflare(plan, dir, approval) {
   const invalid = reasons.length > 0;
   receipt.execution = metadata.run_status === "complete" ? "reported_complete" : "incomplete_or_unknown";
   if (metadata.run_status !== "complete") reasons.push("incomplete_run");
+  if (!plan.auditRunVersion && metadata.audit_ticket_digest !== undefined) reasons.push("legacy_plan_for_new_run");
   if (portable) {
-    compareRemoteSource(plan, metadata, read("source-identity.json"), reasons);
+    compareRemoteSource(plan, metadata, execution, reasons);
   } else {
     if (plan.auditBudget && metadata.audit_plan_digest !== plan.integrity) reasons.push("audit_plan_mismatch");
     if (metadata.target !== plan.target) reasons.push("target_mismatch", "source_identity_required");
@@ -231,6 +238,16 @@ export function importCloudflare(plan, dir, approval) {
     reasons.push(orderOnly ? "scope_order_only" : "scope_membership_mismatch");
   }
   receipt.usage = auditUsage(plan, metadata, receipt.coverage?.total ?? null, reasons);
+  if (plan.auditRunVersion) {
+    const measured = verifyAuditRun(plan, metadata, preflight(plan), execution, read("audit-ticket.json"),
+      read("audit-run.json"), runDigest, root, reasons);
+    receipt.usage.declaredSeconds = receipt.usage.seconds;
+    receipt.usage.seconds = measured;
+    if (reasons.some(reason => ["incomplete_parent_run", "unconfirmed_parent_record", "measurement_unverified",
+      "clock_mismatch", "missing_or_invalid_run_evidence", "run_binding_mismatch"].includes(reason))) {
+      receipt.execution = "incomplete_or_unknown";
+    }
+  }
   if (plan.capabilities.independentAgents !== true) reasons.push("independent_agent_capability");
   if (plan.capabilities.skillRecognized !== true) reasons.push("skill_recognition_capability");
   if (metadata.execution_policy !== "sandboxed-source-and-local-only") reasons.push("execution_policy");
@@ -246,6 +263,7 @@ export function importCloudflare(plan, dir, approval) {
   const gaps = ledger.filter((unit) => !["covered", "candidate", "not_applicable", "out_of_scope"].includes(unit.status) || (unit.status === "candidate" && unit.result_fingerprints?.some((id) => !fingerprints.has(id))));
   const findings = raw.map((item) => ({ id: item.fingerprint, verdict: item.verdict, severity: item.verdict === "confirmed" ? item.severity.overall_severity : null }));
   return seal({ ...resultBase(plan, "cloudflare", retained),
+    ...(plan.auditRunVersion ? { runDigest } : {}),
     ...(portable ? { crossEnvironment: { commit: plan.sourceIdentity.commit, scopeOrderChanged: orderOnly } } : {}),
     auditBudget: receipt.auditBudget, usage: receipt.usage, reportDigest: receipt.reportDigest,
     coverage: receipt.coverage, execution: receipt.execution, validators: receipt.validators, completedAt: metadata.completed_at, findings, coverageGaps: gaps.map((unit) => unit.coverage_id), profile: metadata.profile });

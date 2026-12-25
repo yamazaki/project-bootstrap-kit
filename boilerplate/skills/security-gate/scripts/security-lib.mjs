@@ -236,6 +236,7 @@ export function createPlan({ target, surface, trigger, scopes = ["."], outputRoo
     schemaVersion: 1, kind: "security-plan", id: crypto.randomUUID(), createdAt: now.toISOString(),
     target, surface, trigger, scopes, outputRoot, network, policy, policyDigest: digest(policy), sourceFingerprint: source.fingerprint,
     sourceIdentity: sourceIdentity(target, source),
+    auditRunVersion: 1,
     auditBudget: auditBudget(policy, scopes, source.entries.length, estimate),
     inputs: [...new Set(dependencies)].sort(), inputHashes: Object.fromEntries(dependencies.map((file) => [file, digest(readFile(safePath(target, file)))])),
     providers: Object.fromEntries(Object.keys(ROLES).map((id) => [id, { lock: locks[id], state: installed(target, surface, locks[id]), profile: ROLES[id].profile }])),
@@ -251,6 +252,8 @@ export function preflight(plan) {
   validatePlan(plan);
   const { independentAgents, skillRecognized, sandbox } = plan.capabilities;
   return seal({
+    ...(plan.auditRunVersion === 1 ? { auditRunVersion: 1, policyDigest: plan.policyDigest,
+      toolDigest: digest(plan.providers.cloudflare.lock) } : {}),
     kind: "source-preflight-v1", sourceIdentity: plan.sourceIdentity ?? null,
     scopes: plan.scopes, excludedSegments: [...OMIT], excludedSkills: [".agents/skills/security-audit", ".claude/skills/security-audit"],
     method: "sha256-canonical-sorted-path-mode-sha256-v1", sourceFingerprint: plan.sourceFingerprint,
@@ -274,6 +277,7 @@ function validateSource(plan, approval, now, verifyDatabase) {
   const source = snapshot(plan.target, plan.scopes);
   if (digest(plan.policy) !== plan.policyDigest || digest(loadPolicy(plan.target)) !== plan.policyDigest || source.fingerprint !== plan.sourceFingerprint ||
       (plan.sourceIdentity && digest(sourceIdentity(plan.target, source)) !== digest(plan.sourceIdentity))) fail("Stale source/policy; regenerate the plan.");
+  if (plan.auditRunVersion !== undefined && (plan.auditRunVersion !== 1 || !plan.auditBudget)) fail("Unsupported audit run contract.");
   if (plan.auditBudget !== undefined &&
       digest(plan.auditBudget) !== digest(auditBudget(plan.policy, plan.scopes, source.entries.length, plan.auditBudget?.estimate))) {
     fail("Inconsistent audit budget. Regenerate the plan.");
@@ -373,11 +377,22 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
     if (elapsedHours(result.completedAt, now) > maxAge || (id === "osv" && elapsedHours(result.databaseAt, now) > maxAge)) blocked.push(`${id}: stale evidence`);
     if (!Array.isArray(result.findings) || !result.evidence?.length) { blocked.push(`${id}: missing evidence`); continue; }
     if (id === "cloudflare") cloudflareStatus = result.coverageGaps?.length || result.findings.some((item) => item.verdict === "needs_validation") ? "pending_validation" : "accepted";
+    let runVerified = false;
     for (const evidence of result.evidence) {
-      try { if (!inside(plan.outputRoot, evidence.path) || digest(readFile(safePath(plan.outputRoot, path.relative(plan.outputRoot, evidence.path).split(path.sep).join("/")))) !== evidence.digest) blocked.push(`${id}: changed evidence`); }
+      try {
+        if (!inside(plan.outputRoot, evidence.path)) fail("Invalid evidence path.");
+        const bytes = readFile(safePath(plan.outputRoot, path.relative(plan.outputRoot, evidence.path).split(path.sep).join("/")));
+        if (digest(bytes) !== evidence.digest) blocked.push(`${id}: changed evidence`);
+        if (id === "cloudflare" && plan.auditRunVersion && path.basename(evidence.path) === "audit-run.json") {
+          const proof = JSON.parse(bytes.toString("utf8"));
+          checkSeal(proof);
+          runVerified = proof.kind === "audit-run-v1" && proof.status === "complete" && proof.integrity === result.runDigest;
+        }
+      }
       catch { blocked.push(`${id}: unavailable evidence`); }
     }
     if (id === "cloudflare") {
+      if (plan.auditRunVersion && !runVerified) blocked.push("cloudflare: missing run evidence");
       if (!result.coverage) review.push("cloudflare: unknown coverage breakdown; reimport the original report");
       else {
         try { coverage = assessCoverage(plan, result, decisions, now, blocked, review); }
@@ -412,6 +427,7 @@ export function reuseResult(plan, previousPlan, result, approval) {
       !plan.required.includes(result.provider) || result.sourceFingerprint !== previousPlan.sourceFingerprint ||
       plan.target !== previousPlan.target || result.planDigest !== previousPlan.integrity || plan.sourceFingerprint !== previousPlan.sourceFingerprint || plan.policyDigest !== previousPlan.policyDigest || digest(plan.scopes) !== digest(previousPlan.scopes) || digest(plan.providers[result.provider]?.lock) !== digest(previousPlan.providers[result.provider]?.lock) || plan.outputRoot !== previousPlan.outputRoot) fail("Prior evidence is not compatible with this plan.");
   if (result.provider === "cloudflare") {
+    if (plan.auditRunVersion !== previousPlan.auditRunVersion || (plan.auditRunVersion && !result.runDigest)) fail("Incompatible audit run evidence.");
     if (digest(plan.auditBudget ?? null) !== digest(previousPlan.auditBudget ?? null)) fail("Changed audit budget. Plan and review a new audit.");
     verifiedLedger(previousPlan, result);
   }
@@ -519,7 +535,7 @@ export function diagnose(plan, previous, currentEvidence = {}, previousEvidence 
     files: fileChanges(previous, source),
     target: previous.target !== plan.target, output: previous.outputRoot !== plan.outputRoot,
     scopes: changed(previous.scopes, plan.scopes), policy: previous.policyDigest !== plan.policyDigest,
-    auditBudget: changed(previous.auditBudget, plan.auditBudget),
+    auditBudget: changed(previous.auditBudget, plan.auditBudget), auditRunVersion: changed(previous.auditRunVersion, plan.auditRunVersion),
     configuration: changed([previous.surface, previous.trigger, previous.capabilities], [plan.surface, plan.trigger, plan.capabilities]),
     cloudflareLock: changed(previous.providers.cloudflare.lock, plan.providers.cloudflare.lock),
     osvLock: changed(previous.providers.osv.lock, plan.providers.osv.lock),

@@ -3,13 +3,60 @@
 Run Node.js 22+ using the scripts directory adjacent to this skill. Paths below are examples; select real project and private output locations first. All commands are usable from the generated project without a kit checkout.
 
 ```text
-node <skill>/scripts/security-gate.mjs plan --estimate <private-estimate.json> --target <project> --ai-surface codex --trigger release --output-root <existing-private-directory> --network offline --database-root <reviewed-cache> --database-at <ISO-time> --save <external-plan.json>
+node <skill>/scripts/security-gate.mjs plan --estimate <private-estimate.json> --capabilities <verified-capabilities.json> --target <project> --ai-surface codex --trigger release --output-root <existing-private-directory> --network offline --database-root <reviewed-cache> --database-at <ISO-time> --save <external-plan.json>
 node <skill>/scripts/security-gate.mjs install --plan <external-plan.json> --provider cloudflare --approve-plan <reviewed-digest>
 node <skill>/scripts/security-gate.mjs install --plan <external-plan.json> --provider osv --approve-plan <reviewed-digest>
 node <skill>/scripts/security-gate.mjs run-osv --plan <external-plan.json> --approve-plan <reviewed-digest> --database-root <reviewed-cache> --database-at <ISO-time> --save <external-osv-result.json>
-node <skill>/scripts/security-gate.mjs import-cloudflare --plan <external-plan.json> --report <external-audit-directory> --approve-plan <reviewed-digest> --save <external-cloudflare-result.json>
+# Complete the code audit and import below before running gate.
 node <skill>/scripts/security-gate.mjs gate --plan <external-plan.json> --osv-result <external-osv-result.json> --cloudflare-result <external-cloudflare-result.json>
 ```
+
+## Starting and checking a code audit
+
+Use a trusted coordinator outside the target. It must verify human approval, separate reviewer sessions and actual skill recognition against private records. Neither a statement in the report nor a digest authenticates those records. A count of working directories is insufficient.
+
+1. Use a full Git worktree with a committed HEAD. Obtain the expected full commit ID from the approved request before inspecting the executing checkout. A clean working tree alone is insufficient. Check any dirty or untracked files explicitly. Generate a plan with `--estimate` and `--capabilities` on each side. Install the verified tool before starting.
+2. On the requesting side run `preflight --plan <receiving-plan> --save <private-request.json>`. Review the actual snapshot, scope, exclusions, policy, approved budget and provider pin. Use the same plan and its preflight for a single checkout. For remote static review, transfer only the reviewed request through an authorized private channel and use a separate execution plan. Both sides must agree on commit, files, contents, scope members, exclusions, policy, tool and budget. Paths, modes, scope order and local plan IDs may differ.
+3. Prepare the coordinator's private authorization JSON. Use the executing plan's integrity for planDigest and the reviewed request's integrity for requestDigest. Reference actual approvals and capability observations. For local target execution use mode sandbox with sandboxRef and verified sandbox capabilities. A reference cannot replace verification.
+
+```json
+{
+  "planDigest": "<execution-plan-integrity>", "requestDigest": "<request-integrity>",
+  "coordinatorId": "<parent-session>", "mode": "static",
+  "approvalRef": "<authorized-operation>", "independenceRef": "<session-allocation-record>",
+  "recognitionRef": "<skill-recognition-record>"
+}
+```
+
+Start one long-lived process on the execution side before dispatching anyone. Choose a new directory name under the executing plan's private output root. Keep its standard input open.
+
+```text
+node <skill>/scripts/security-gate.mjs start-audit --plan <execution-plan> --approve-plan <execution-plan-integrity> --expected-commit <requested-full-commit> --request <private-request.json> --authorization <private-authorization.json> --directory run-01
+```
+
+Wait for the started line. On failure retain the error and dispatch nobody. The process writes source-identity.json and audit-ticket.json. Use the ticket's sourceFingerprint as source_ref, planDigest as audit_plan_digest, preflightDigest as source_identity_digest and integrity as audit_ticket_digest. Keep target and scope_paths from the execution plan. Never substitute a commit ID for a fingerprint.
+
+The parent sends one JSON object per line. The process records times and reservations and never launches an agent itself. For example, the first two rows below precede dispatch and the last two follow actual returns. Use the complete workflow and record every attempt, including failed launches and retries.
+
+```jsonl
+{"event":"send","id":"1","role":"review","retry":false,"reserveYen":0,"reserveSeconds":45}
+{"event":"send","id":"2","role":"verify","retry":false,"reserveYen":0,"reserveSeconds":40}
+{"event":"end","id":"2","agentId":"session-b","outcome":"success","costYen":0}
+{"event":"end","id":"1","agentId":"session-a","outcome":"success","costYen":0}
+```
+
+Use unique request IDs. Wait for accepted before each send. Reserve the remaining wall time needed for all concurrent work and finalization, and the maximum extra cost for this attempt. Outstanding cost reservations count toward the limit. Record the actual agent ID at end (optional only for refused). Two distinct successful non-parent sessions are the minimum observable separation. Check assignment and independence against the parent log separately. The coordinator must cancel outstanding work on refusal, timeout or interruption. To stop explicitly send `{"event":"stop","reason":"other"}` using time, calls, cost or other. EOF, termination and unfinished calls prevent completion. A lost process cannot be resumed or reconstructed from estimates.
+
+After the last content review, place architecture.md, coverage-ledger.json, findings.json, REPORT.md, FINDINGS-DETAIL.md and NEEDS-VALIDATION.md in run-01 and send `{"event":"finish"}`. The process includes both pinned validators, source recheck and report hashing in the interval, writes audit-run.json and emits runDigest, completed_at and duration_seconds. Preserve the digest in the trusted parent log separately from the report. Finalize the original run-metadata.json once, using those times, the ticket fields above and the actual attempts in send order. Only a complete parent record permits complete metadata. On interruption keep incomplete status and the reason.
+
+The interval runs from ticket issuance through final validation including waits. Use UTC ISO timestamps with milliseconds and a single monotonic elapsedMs. Round seconds upward for display. Differences over one second between clocks or from the declaration fail verification. Both unrounded measurements must fit the limit. Missing or discontinuous clocks require a new run.
+
+```text
+node <skill>/scripts/security-gate.mjs check-cloudflare --plan <execution-plan> --approve-plan <execution-plan-integrity> --report <private-root>/run-01 --run-digest <trusted-parent-digest>
+node <skill>/scripts/security-gate.mjs import-cloudflare --plan <receiving-plan> --approve-plan <receiving-plan-integrity> --report <receiving-private-root>/run-01 --run-digest <trusted-parent-digest> --save <external-cloudflare-result.json>
+```
+
+Check the original on the execution side before transfer. This read-only check uses the import checks without writing results or rejection receipts. Transfer the whole untouched directory privately for remote review. Obtain the trusted digest from the parent through a separate trusted channel, never from the submitted directory alone. Equivalent coordinators may supply the same sealed records if they observe the full interval and maintain the same bindings. Review the actual records before accepting the digest. Only import creates a gate result. Keep old plans and originals together for historical review. Never remove auditRunVersion or backfill missing evidence.
 
 ## Code audit estimates and usage
 
@@ -46,7 +93,7 @@ Dependency inputs are discovered from common lockfile names. Repeat `--input <re
 
 For Cloudflare, pass `--capabilities <external-json>` to `plan` after verifying actual capabilities. Its object uses `skillRecognized`, `independentAgents`, and `sandbox` booleans. These are recorded observations by the coordinator, never an implementation of isolation or proof of independence. A source-only run can use `sandbox=false`, provided metadata explicitly declares no target execution. Otherwise missing sandbox blocks import.
 
-The `--save` path must also be inside the selected private output root, including after resolving its parent. The output directory must exist, be separate from the repository and its ancestors, and have private permissions (0700 on POSIX). Outputs are exclusively created, not overwritten. Plan flags authorize nothing by themselves: the calling agent must have actual human consent. A mutation plan expires after 24 hours; changed source/policy/adapter always requires regeneration. A changed plan must be checked against the previous human authorization before reuse.
+The `--save` path must also be inside the selected private output root, including after resolving its parent. The output directory must exist, be separate from the repository and its ancestors, and have private permissions (0700 on POSIX). Outputs are exclusively created, not overwritten. Plan flags authorize nothing by themselves: the calling agent must have actual human consent. A mutation plan expires after 24 hours; changed source/policy/adapter always requires regeneration. Obtain fresh approval and repeat preflight after changing a code audit plan.
 
 Cloudflare import requires `run-metadata.json`, architecture, coverage ledger, findings and all three final reports; metadata must match source/scope/target and complete standard/deep mode. Both exact pinned upstream validators run before normalization. Planned/deferred/blocked coverage and dangling candidates remain gaps. `quick` is not accepted as the standard baseline. Metadata must also retain finite `budget`, observed `agent_invocations` and `duration_seconds` within the plan limits. `completed_at` is the actual ISO audit completion time; the importer preserves it as `completedAt` and rejects missing/invalid values or timestamps more than one minute in the future. Importing an old report never refreshes its age. Counts, timestamps and capability observations still require trusted coordinator review.
 
@@ -68,7 +115,7 @@ Pass the file from `run-osv --save` directly to `gate --osv-result`, including f
 For a source-only audit on a different checkout, use the updated gate on both sides.
 
 1. Use each Git worktree root as the target (narrow the audit with --scope if needed). Generate a separate plan in each checkout and run `node <skill>/scripts/security-gate.mjs preflight --plan <private-plan.json>`. Compare the full Git HEAD commit, sorted relative file names and file bytes (sourceIdentity.commit, files and contents), scope members, exclusions, pinned version, capabilities and budgets. The two file digests include untracked files in scope. Different absolute roots, permission bits and scope order are allowed for this static comparison. Review environment-specific behavior and executable permissions separately.
-2. Before the audit, use the auditing checkout's preflight with `--save <private-report-directory>/source-identity.json`. Set `source_identity_digest` to its `integrity` in the original run-metadata.json. Use the auditing checkout's real target, sourceFingerprint as source_ref and original scope_paths. Record target_execution_performed=false only when true. Re-run preflight against the same plan after the audit and check the digest again. Stop on drift.
+2. Use the execution-side source-identity.json created by start-audit. Do not overwrite it. Set `source_identity_digest` to its `integrity` in the original run-metadata.json. Use the auditing checkout's real target, sourceFingerprint as source_ref and original scope_paths. Record target_execution_performed=false only when true. Re-run preflight against the same plan after the audit and check the digest again. Stop on drift.
 3. Use an authorized private channel for the original report including source-identity.json. Relative paths, commit IDs, fingerprints and raw metadata can identify projects. Do not transfer the whole plan. Verify provenance separately. The digest binds records together but cannot authenticate the operator. Import against the receiving plan. The attached summary remains part of the checked evidence. Missing Git history or missing original binding requires a new aligned audit. Never edit earlier reports. Dynamic execution evidence and OSV reuse do not gain this exception.
 
 Keep the original report directory intact under the private output root. After plan authorization and provider verification, a rejected import exits nonzero and prints a unique receipt filename under that root. No result is saved. The receipt records declared execution, both validator outcomes, reasons and plan binding without raw validator text. Inspect it and run:

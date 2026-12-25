@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { createInterface } from "node:readline";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { acceptFindings, auditStats, createPlan, coverageSummary, diagnose, preflight, digest, evaluate, installed, json, readFile, reuseResult, safePath, seal, validatePlan } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
 import { installProvider } from "../boilerplate/skills/security-gate/scripts/install.mjs";
-import { importCloudflare, importOsv, noDependencies, normalizeOsv, runOsv } from "../boilerplate/skills/security-gate/scripts/providers.mjs";
+import { startAudit } from "../boilerplate/skills/security-gate/scripts/audit-run.mjs";
+import { checkCloudflare, importCloudflare, importOsv, noDependencies, normalizeOsv, runOsv } from "../boilerplate/skills/security-gate/scripts/providers.mjs";
 import { dryRun, apply } from "../upgrades/security-assurance/handler.mjs";
 
 const kit = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -33,6 +35,17 @@ function fixture(osvBinary = () => "fixture binary\n") {
   return { target, outputRoot, make, bytes, fetch: async (value) => bytes.get(value.path), cloudflare, osv };
 }
 async function test(label, fn, osvBinary) { const f = fixture(osvBinary); await fn(f); count += 1; console.log(`[OK] ${label}`); }
+// Preserve the v0.20 import fixtures verbatim. Older plans lack the run contract.
+async function legacyImportTest(label, fn) {
+  await test("v0.20: " + label, f => {
+    const current = f.make;
+    f.make = options => {
+      const { auditRunVersion, ...legacy } = current(options);
+      return seal(legacy);
+    };
+    return fn(f);
+  });
+}
 function rawOsv(target, advisories = []) { return { results: [{ source: { path: path.join(target, "package-lock.json"), type: "lockfile" }, packages: [{ package: { name: "fixture-dependency", version: "1.0.0", ecosystem: "npm" }, vulnerabilities: advisories }] }] }; }
 function attempts(count) { return Array.from({ length: count }, () => ({ outcome: "success", retry: false })); }
 function cfReport(f, plan, findings = [], ledger = [{ status: "covered", coverage_id: "fixture-unit" }]) {
@@ -46,9 +59,223 @@ function evidenceResult(f, plan, provider, findings = []) {
   const ledger = [{ status: "covered", coverage_id: "fixture" }];
   const extra = provider === "cloudflare" ? { coverage: coverageSummary(ledger) } : {};
   const file = provider === "cloudflare" ? put(fs.mkdtempSync(path.join(f.outputRoot, "run-")), "coverage-ledger.json", ledger) : put(f.outputRoot, `evidence-${provider}-${Date.now()}-${Math.random()}.json`, "{}\n");
-  return seal({ ...extra, schemaVersion: 1, kind: "security-result", provider, planDigest: plan.integrity, sourceFingerprint: plan.sourceFingerprint, completedAt: new Date().toISOString(), databaseAt: new Date().toISOString(), state: "complete", findings, coverageGaps: [], evidence: [{ path: file, digest: digest(readFile(file)) }] });
+  const evidence = [{ path: file, digest: digest(readFile(file)) }];
+  if (provider === "cloudflare" && plan.auditRunVersion) {
+    const proof = seal({ kind: "audit-run-v1", status: "complete" });
+    extra.runDigest = proof.integrity;
+    const runFile = put(path.dirname(file), "audit-run.json", proof);
+    evidence.push({ path: runFile, digest: digest(readFile(runFile)) });
+  }
+  return seal({ ...extra, schemaVersion: 1, kind: "security-result", provider, planDigest: plan.integrity, sourceFingerprint: plan.sourceFingerprint, completedAt: new Date().toISOString(), databaseAt: new Date().toISOString(), state: "complete", findings, coverageGaps: [], evidence });
 }
+function fixtureGit(target, ...args) {
+  const r = spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: target, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+}
+async function setupRun(f) {
+  put(f.target, "docs/SECURITY_ASSURANCE.json", { ...f.make().policy, maxSeconds: 60 });
+  fixtureGit(f.target, "init", "-q");
+  fixtureGit(f.target, "add", ".");
+  fixtureGit(f.target, "commit", "-qm", "fixture");
+  const estimate = { profile: "standard", seconds: 50, agentInvocations: 8, additionalCostYen: 0, approvedAdditionalCostYen: 0 };
+  const plan = seal({ ...f.make({ estimate }), createdAt: new Date(Date.now() - 120000).toISOString() });
+  await installProvider(plan, "cloudflare", plan.integrity, f.fetch);
+  return plan;
+}
+function authorization(plan, request) {
+  return { planDigest: plan.integrity, requestDigest: request.integrity, mode: "static",
+    coordinatorId: "parent", approvalRef: "owner-record", independenceRef: "sessions", recognitionRef: "tool" };
+}
+const launch = id => ({ event: "send", id, role: "review", retry: false, reserveYen: 0, reserveSeconds: 2 });
+const end = id => ({ event: "end", id, agentId: "agent-" + id, outcome: "success", costYen: 0 });
+function runFixture(f, plan, request = preflight(plan)) {
+  const session = startAudit(plan, plan.integrity, plan.sourceIdentity.commit, request, authorization(plan, request));
+  const root = cfReport({ ...f, outputRoot: plan.outputRoot }, plan);
+  for (const event of [launch("one"), launch("two"), end("two"), end("one")]) session.event(event);
+  const run = session.finish(root);
+  assert.equal(run.status, "complete", run.stopReason);
+  const metadata = { ...json(path.join(root, "run-metadata.json")), agent_invocations: 2, attempts: attempts(2),
+    audit_ticket_digest: session.ticket.integrity, source_identity_digest: session.local.integrity,
+    completed_at: run.completedAt, duration_seconds: Math.ceil(run.elapsedMs / 1000) };
+  put(root, "source-identity.json", session.local);
+  put(root, "audit-ticket.json", session.ticket);
+  put(root, "audit-run.json", run);
+  put(root, "run-metadata.json", metadata);
+  return { root, metadata, ticket: session.ticket, run };
+}
+const gateCli = path.join(kit, "boilerplate/skills/security-gate/scripts/security-gate.mjs");
 try {
+  await test("no launch before requested version, capabilities, approval and estimate agree", async f => {
+    const plan = await setupRun(f), request = preflight(plan), auth = authorization(plan, request);
+    const expected = plan.sourceIdentity.commit;
+    const cli = (...args) => spawnSync(process.execPath, [gateCli, "start-audit", ...args], { input: "", encoding: "utf8" });
+    assert.match(cli().stderr, /Missing --plan/u);
+    const args = ["--plan", put(f.outputRoot, "plan", plan), "--request", put(f.outputRoot, "request", request),
+      "--authorization", put(f.outputRoot, "auth", auth), "--directory", "run"];
+    for (const additional of [[], ["--approve-plan", plan.integrity, "--expected-commit", "wrong"]]) {
+      const reject = cli(...args, ...additional);
+      assert.equal(reject.status, 1);
+      assert.equal(reject.stdout, "");
+      assert(!fs.existsSync(path.join(f.outputRoot, "run")));
+    }
+    assert.throws(() => startAudit(plan, plan.integrity, expected, request, { ...auth, independenceRef: "" }), /capability_evidence/u);
+    assert.throws(() => startAudit(plan, plan.integrity, expected, seal({ ...request, excludedSegments: [] }), auth), /preflight_mismatch/u);
+    assert.throws(() => startAudit(plan, plan.integrity, expected, request, { ...auth, mode: "sandbox" }), /sandbox/u);
+    const setup = f.make({ estimate: null });
+    assert.equal(preflight(setup).auditBudget.estimate, null);
+    assert.throws(() => startAudit(setup, setup.integrity, expected, request, auth), /estimate/u);
+    const incapable = f.make({ estimate: plan.auditBudget.estimate, capabilities: {} });
+    assert.throws(() => startAudit(incapable, incapable.integrity, expected, request, auth), /capability/u);
+    const stopped = cli(...args, "--approve-plan", plan.integrity, "--expected-commit", expected);
+    assert.equal(stopped.status, 2, stopped.stderr);
+    const record = json(path.join(f.outputRoot, "run/audit-run.json"));
+    assert.equal(record.status, "incomplete");
+    assert.equal(record.stopReason, "input_closed");
+    assert.equal(record.attempts.length, 0);
+    fixtureGit(f.target, "commit", "-qm", "different version", "--allow-empty");
+    assert.throws(() => startAudit(plan, plan.integrity, expected, request, auth), /Stale/u);
+  });
+  await test("parent wall and monotonic time, exact limit, overrun and missing clocks share one submission check", async f => {
+    const plan = await setupRun(f);
+    const { root, metadata, ticket, run } = runFixture(f, plan);
+    const inspect = (wall, mono, declared, pattern) => {
+      const startedAt = new Date(Date.parse(run.completedAt) - wall).toISOString();
+      const t = seal({ ...ticket, startedAt });
+      const r = seal({ ...run, ticketDigest: t.integrity, elapsedMs: mono });
+      put(root, "audit-ticket.json", t);
+      put(root, "audit-run.json", r);
+      put(root, "run-metadata.json", { ...metadata, audit_ticket_digest: t.integrity, duration_seconds: declared });
+      const args = [plan, root, plan.integrity, r.integrity];
+      const before = fs.readdirSync(f.outputRoot);
+      if (pattern) {
+        assert.throws(() => checkCloudflare(...args), pattern);
+        assert.deepEqual(fs.readdirSync(f.outputRoot), before);
+        assert.throws(() => importCloudflare(...args), pattern);
+        const receipt = json(path.join(f.outputRoot, fs.readdirSync(f.outputRoot).find(name => !before.includes(name))));
+        assert.equal(evaluate(plan, {}, new Date(), [], receipt).state, "BLOCKED");
+        return receipt;
+      }
+      const checked = checkCloudflare(...args);
+      assert.equal(checked.checked, true);
+      assert.equal(checked.state, undefined);
+      const result = importCloudflare(...args);
+      assert.equal(checked.reportDigest, result.reportDigest);
+      assert.equal(result.usage.seconds, Math.max(wall, mono) / 1000);
+      assert.equal(evaluate(plan, { cloudflare: result, osv: evidenceResult(f, plan, "osv") }).state, "READY");
+    };
+    inspect(50000, 50000, 50);
+    inspect(59999, 59999.8, 60);
+    inspect(60000, 60000, 60);
+    inspect(60000, 60000.01, 60, /budget_time/u);
+    inspect(61000, 61000, 61, /budget_time/u);
+    inspect(50000, undefined, 50, /measurement_unverified/u);
+    const mismatch = inspect(75000, 50000, 50, /clock_mismatch/u);
+    assert(mismatch.reasons.includes("duration_mismatch") && mismatch.reasons.includes("budget_time"));
+    assert.equal(mismatch.usage.seconds, 75);
+  });
+  await test("binding, independent sessions, parent costs and final content are mandatory on both sides", async f => {
+    const plan = await setupRun(f);
+    const { root, metadata, ticket, run } = runFixture(f, plan);
+    const check = (pattern, proof = run.integrity) => {
+      for (const fn of [checkCloudflare, importCloudflare]) assert.throws(() => fn(plan, root, plan.integrity, proof), pattern);
+    };
+    check(/unconfirmed_parent_record/u, null);
+    const accepted = importCloudflare(plan, root, plan.integrity, run.integrity);
+    const stripped = seal({ ...accepted, evidence: accepted.evidence.filter(e => path.basename(e.path) !== "audit-run.json") });
+    assert.equal(evaluate(plan, { cloudflare: stripped, osv: evidenceResult(f, plan, "osv") }).state, "BLOCKED");
+    for (const key of ["source_ref", "audit_plan_digest", "source_identity_digest", "audit_ticket_digest"]) {
+      put(root, "run-metadata.json", { ...metadata, [key]: undefined });
+      check(/run_binding_mismatch/u);
+    }
+    put(root, "run-metadata.json", metadata);
+    put(root, "audit-ticket.json", runFixture(f, plan).ticket);
+    check(/run_binding_mismatch/u);
+    put(root, "audit-ticket.json", ticket);
+    for (const [changes, pattern] of [[{ agentId: run.attempts[0].agentId }, /independence/u],
+      [{ endedAt: null }, /parent_attempt/u], [{ costYen: 1 }, /parent_cost/u]]) {
+      const altered = seal({ ...run, attempts: [run.attempts[0], { ...run.attempts[1], ...changes }] });
+      put(root, "audit-run.json", altered);
+      check(pattern, altered.integrity);
+    }
+    put(root, "audit-run.json", run);
+    put(root, "REPORT.md", "changed");
+    check(/content_mismatch/u);
+    put(f.target, "src/api.js", "changed source");
+    check(/Stale/u);
+  });
+  await test("same revision in another checkout binds both plans, allows scope reordering and rejects policy drift", async f => {
+    const initial = await setupRun(f);
+    const opts = { estimate: initial.auditBudget.estimate, trigger: "change" };
+    const plan = f.make({ ...opts, scopes: ["src", "docs"] });
+    const request = preflight(plan);
+    const other = path.join(f.outputRoot, "other");
+    fixtureGit(f.target, "clone", "-q", "--no-local", f.target, other);
+    const remote = f.make({ ...opts, scopes: ["docs", "src"], target: other, outputRoot: fs.mkdtempSync(path.join(f.outputRoot, "remote-")) });
+    await installProvider(remote, "cloudflare", remote.integrity, f.fetch);
+    const bad = seal({ ...request, policyDigest: digest("different") });
+    assert.throws(() => startAudit(remote, remote.integrity, remote.sourceIdentity.commit, bad, authorization(remote, bad)), /preflight/u);
+    const { root, run } = runFixture(f, remote, request);
+    assert(checkCloudflare(remote, root, remote.integrity, run.integrity).checked);
+    const accepted = importCloudflare(plan, root, plan.integrity, run.integrity);
+    assert(accepted.crossEnvironment.scopeOrderChanged);
+    const unrelated = f.make({ ...opts, scopes: plan.scopes });
+    assert.throws(() => importCloudflare(unrelated, root, unrelated.integrity, run.integrity), /run_binding/u);
+    const legacy = seal({ ...plan, auditRunVersion: undefined });
+    assert.throws(() => importCloudflare(legacy, root, legacy.integrity, run.integrity), /legacy_plan/u);
+  });
+  await test("interactive coordinator emits a ticket before dispatch and a separate digest before inspection", async f => {
+    const plan = await setupRun(f), request = preflight(plan);
+    const args = ["--plan", put(f.outputRoot, "plan", plan), "--approve-plan", plan.integrity];
+    const child = spawn(process.execPath, [gateCli, "start-audit", ...args, "--directory", "interactive",
+      "--expected-commit", plan.sourceIdentity.commit, "--request", put(f.outputRoot, "request", request),
+      "--authorization", put(f.outputRoot, "authorization", authorization(plan, request))]);
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const next = async () => JSON.parse((await lines.next()).value);
+    const exit = new Promise(resolve => child.on("exit", resolve));
+    try {
+      const root = path.join(f.outputRoot, "interactive");
+      const started = await next();
+      assert.equal(started.status, "started");
+      assert.equal(started.ticket.preflightDigest, request.integrity);
+      for (const row of [launch("1"), launch("2"), end("2"), end("1")]) {
+        child.stdin.write(JSON.stringify(row) + "\n");
+        assert.equal((await next()).accepted, true);
+      }
+      const source = cfReport(f, plan);
+      for (const name of fs.readdirSync(source)) if (name !== "run-metadata.json") fs.copyFileSync(path.join(source, name), path.join(root, name));
+      child.stdin.write('{"event":"finish"}\n');
+      const done = await next();
+      assert.equal(done.status, "complete");
+      child.stdin.end();
+      assert.equal(await exit, 0);
+      put(root, "run-metadata.json", { ...json(path.join(source, "run-metadata.json")), completed_at: done.completed_at,
+        duration_seconds: done.duration_seconds, agent_invocations: 2, attempts: attempts(2),
+        source_identity_digest: request.integrity, audit_ticket_digest: started.ticket.integrity });
+      for (const command of ["check-cloudflare", "import-cloudflare"]) {
+        const result = spawnSync(process.execPath, [gateCli, command, ...args, "--report", root, "--run-digest", done.runDigest], { encoding: "utf8" });
+        assert.equal(result.status, 0, result.stderr);
+        const data = JSON.parse(result.stdout);
+        assert.equal(data.runDigest, done.runDigest);
+        assert.equal(data.state, command === "check-cloudflare" ? undefined : "complete");
+      }
+    } finally { child.stdin.end(); }
+  });
+  await test("parallel work retains reservations, incomplete and changed targets cannot finish cleanly", async f => {
+    const plan = await setupRun(f), request = preflight(plan);
+    const begin = () => startAudit(plan, plan.integrity, plan.sourceIdentity.commit, request, authorization(plan, request));
+    const root = cfReport({ ...f, outputRoot: plan.outputRoot }, plan);
+    const session = begin();
+    assert.throws(() => session.event({ ...launch("a"), reserveYen: 1 }), /cost/u);
+    assert.throws(() => session.event({ ...launch("a"), reserveSeconds: 61 }), /time/u);
+    session.event(launch("a"));
+    assert.throws(() => session.event(launch("a")), /reservation/u);
+    assert.equal(session.finish(root).status, "incomplete");
+    assert.throws(() => session.event(end("a")), /closed/u);
+    const changed = begin();
+    for (const e of [launch("a"), launch("b"), end("a"), end("b")]) changed.event(e);
+    put(f.target, "src/api.js", "different");
+    assert.equal(changed.finish(root).status, "incomplete");
+  });
   await test("diagnosis separates declared roles, unknowns, mode, inputs and simultaneous changes", (f) => {
     const policy = "docs/SECURITY_ASSURANCE.json";
     const roles = { "history.md": "record", "screen.md": "artifact", "settings": "config", "check.js": "rules", "build/out": "generated" };
@@ -115,7 +342,7 @@ try {
     assert.equal(summary.toolVersion, "fixture");
     for (const value of [plan.target, plan.outputRoot, plan.policy.owner, "sensitive"]) assert(!JSON.stringify(summary).includes(value));
   });
-  await test("Cloudflare receipts separate run, format, plan and pending validation", async (f) => {
+  await legacyImportTest("Cloudflare receipts separate run, format, plan and pending validation", async (f) => {
     const plan = f.make({ scopes: ["src", "docs"], trigger: "change" });
     await installProvider(plan, "cloudflare", plan.integrity, f.fetch);
     const dir = cfReport(f, plan), file = path.join(dir, "run-metadata.json");
@@ -149,7 +376,7 @@ try {
     put(dir, "findings.json", []);
     assert.equal(evaluate(plan, { osv, cloudflare: importCloudflare(plan, dir, plan.integrity) }).state, "READY");
   });
-  await test("source-only import across Git checkouts checks commit, relative files and bytes independently", async (f) => {
+  await legacyImportTest("source-only import across Git checkouts checks commit, relative files and bytes independently", async (f) => {
     const git = (cwd, ...args) => {
       const run = spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" });
       assert.equal(run.status, 0, run.stderr);
@@ -211,7 +438,7 @@ try {
     git(f.target, "commit", "-q", "--allow-empty", "-m", "local head change");
     assert.throws(() => validatePlan(plan), /Stale source/u);
   });
-  await test("CLI keeps a rejected report separate from a result", async (f) => {
+  await legacyImportTest("CLI keeps a rejected report separate from a result", async (f) => {
     const plan = f.make();
     await installProvider(plan, "cloudflare", plan.integrity, f.fetch);
     const file = put(f.outputRoot, "plan.json", plan);
@@ -298,9 +525,9 @@ try {
     assert(diagnose(plan, plan, { osv }, {}, expired).current.recheck.includes("osv"));
   });
   await test("dependency N/A needs explicit owner review and no manifests", (f) => { const plan = f.make(); const result = noDependencies(plan, "Only built-in runtime modules; reviewed inventory", plan.integrity); assert.equal(result.applicability, "not_applicable"); put(f.target, "package.json", "{}\n"); const next = f.make(); assert.throws(() => noDependencies(next, "none", next.integrity), /manifest/u); });
-  await test("Cloudflare import runs validators and checks source/scope", async (f) => { const plan = f.make(); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan); assert.equal(importCloudflare(plan, dir, plan.integrity).state, "complete"); const metadata = json(path.join(dir, "run-metadata.json")); metadata.source_ref = "other"; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /match/u); });
-  await test("Cloudflare quick/incomplete/missing capability are rejected", async (f) => { const plan = f.make({ capabilities: {} }); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /capability/u); const metadata = json(path.join(dir, "run-metadata.json")); metadata.run_status = "incomplete"; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /incomplete/u); });
-  await test("all-excluded ledgers retain diagnostic counts and cannot pass", async (f) => {
+  await legacyImportTest("Cloudflare import runs validators and checks source/scope", async (f) => { const plan = f.make(); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan); assert.equal(importCloudflare(plan, dir, plan.integrity).state, "complete"); const metadata = json(path.join(dir, "run-metadata.json")); metadata.source_ref = "other"; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /match/u); });
+  await legacyImportTest("Cloudflare quick/incomplete/missing capability are rejected", async (f) => { const plan = f.make({ capabilities: {} }); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /capability/u); const metadata = json(path.join(dir, "run-metadata.json")); metadata.run_status = "incomplete"; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /incomplete/u); });
+  await legacyImportTest("all-excluded ledgers retain diagnostic counts and cannot pass", async (f) => {
     const plan = f.make();
     await installProvider(plan, "cloudflare", plan.integrity, f.fetch);
     const dir = cfReport(f, plan, [], [
@@ -312,7 +539,7 @@ try {
     assert.equal(gate.state, "BLOCKED");
     assert.deepEqual(gate.coverage, { total: 2, covered: 0, candidate: 0, other: 0, out_of_scope: 1, not_applicable: 1 });
   });
-  await test("coverage decisions are private, bounded, specific to a plan and never clear blockers", async (f) => {
+  await legacyImportTest("coverage decisions are private, bounded, specific to a plan and never clear blockers", async (f) => {
     const policy = "docs/SECURITY_ASSURANCE.json";
     put(f.target, policy, { ...json(path.join(f.target, policy)), outOfScopeIds: ["private-out"] });
     const opts = { trigger: "change", scopes: ["src"] };
@@ -376,7 +603,7 @@ try {
     assert.equal(gate([out, na]).state, "BLOCKED");
     assert.throws(() => reuseResult(next, plan, result, next.integrity), /Changed coverage/u);
   });
-  await test("full coverage distinguishes unplanned exclusions from missing mandatory units", async (f) => {
+  await legacyImportTest("full coverage distinguishes unplanned exclusions from missing mandatory units", async (f) => {
     const policy = "docs/SECURITY_ASSURANCE.json";
     const base = json(path.join(f.target, policy));
     const first = f.make();
@@ -398,7 +625,7 @@ try {
     put(f.target, policy, { ...base, requiredCoverageIds: ["x", "x"] });
     assert.throws(() => f.make(), /Invalid coverage/u);
   });
-  await test("dangling/deferred coverage cannot pass", async (f) => { const plan = f.make(); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan, [], [{ status: "candidate", coverage_id: "one", result_fingerprints: ["missing"] }]); assert.equal(importCloudflare(plan, dir, plan.integrity).coverageGaps.length, 1); });
+  await legacyImportTest("dangling/deferred coverage cannot pass", async (f) => { const plan = f.make(); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan, [], [{ status: "candidate", coverage_id: "one", result_fingerprints: ["missing"] }]); assert.equal(importCloudflare(plan, dir, plan.integrity).coverageGaps.length, 1); });
   await test("both current zero-finding results pass only with evidence", (f) => { const plan = f.make(); const runs = { cloudflare: evidenceResult(f, plan, "cloudflare"), osv: evidenceResult(f, plan, "osv") }; assert.equal(evaluate(plan, runs).state, "READY"); assert.equal(evaluate(plan, { osv: runs.osv }).state, "BLOCKED"); });
   await test("tampered or deleted evidence blocks readiness", (f) => { const plan = f.make(); const runs = { cloudflare: evidenceResult(f, plan, "cloudflare"), osv: evidenceResult(f, plan, "osv") }; fs.unlinkSync(runs.osv.evidence[0].path); assert.equal(evaluate(plan, runs).state, "BLOCKED"); });
   await test("high/critical and unvalidated boundaries block", (f) => { const plan = f.make(); for (const finding of [{ id: "one", verdict: "confirmed", severity: "high" }, { id: "two", verdict: "needs_validation", severity: null }]) assert.equal(evaluate(plan, { cloudflare: evidenceResult(f, plan, "cloudflare", [finding]), osv: evidenceResult(f, plan, "osv") }).state, "BLOCKED"); });
@@ -468,7 +695,7 @@ exit ${exitCode}
     assert.deepEqual(summary.auditBudget.estimate, estimate);
     assert.equal(summary.planDigest, json(file).integrity);
   });
-  await test("full audit duration is inclusive and independent of the OSV timeout, scope and gate", async f => {
+  await legacyImportTest("full audit duration is inclusive and independent of the OSV timeout, scope and gate", async f => {
     const original = f.make();
     await installProvider(original, "cloudflare", original.integrity, f.fetch);
     const run = (plan, seconds, extra = {}, findings = []) => {
@@ -494,7 +721,7 @@ exit ${exitCode}
     const cloudflare = run(plan, 3676, { profile: "deep" }, [{ fingerprint: "pending", verdict: "needs_validation" }]);
     assert.equal(evaluate(plan, { cloudflare, osv: evidenceResult(f, plan, "osv") }).state, "BLOCKED");
   });
-  await test("each sent call counts once, including retries and refused launches", async f => {
+  await legacyImportTest("each sent call counts once, including retries and refused launches", async f => {
     const plan = f.make();
     await installProvider(plan, "cloudflare", plan.integrity, f.fetch);
     const run = (calls, rows = attempts(calls)) => {
@@ -514,7 +741,7 @@ exit ${exitCode}
     assert.deepEqual(run(3, ["refused", "unknown", "interrupted"].map(outcome => ({ outcome, retry: false }))).counts,
       { success: 0, failed: 1, interrupted: 1, unknown: 1, retries: 0, refused: 1 });
   });
-  await test("time and call changes never raise the authorized additional cost", async f => {
+  await legacyImportTest("time and call changes never raise the authorized additional cost", async f => {
     const base = f.make(), estimate = base.auditBudget.estimate;
     const set = changes => put(f.target, "docs/SECURITY_ASSURANCE.json", { ...base.policy, ...changes });
     for (const value of [-1, 1.5, null, "10", 100001, 0]) {
@@ -547,7 +774,7 @@ exit ${exitCode}
     assert.throws(() => validatePlan(updated, plan.integrity), /approve-plan/u);
     assert.throws(() => validatePlan(seal({ ...updated, auditBudget: { ...updated.auditBudget, maxSeconds: 5400 } })), /Inconsistent/u);
   });
-  await test("legacy attempts stay unknown and statistics group scale, limits and interruptions without paths", async f => {
+  await legacyImportTest("legacy attempts stay unknown and statistics group scale, limits and interruptions without paths", async f => {
     const policy = f.make().policy;
     delete policy.maxAdditionalCostYen;
     put(f.target, "docs/SECURITY_ASSURANCE.json", { ...policy, maxSeconds: 920 });
@@ -592,9 +819,9 @@ exit ${exitCode}
     assert.deepEqual(JSON.parse(out.stdout), summary);
     for (const value of [plan.target, plan.integrity, "api.js"]) assert(!out.stdout.includes(value));
   });
-  await test("Cloudflare refuses unbounded or over-budget campaign evidence", async (f) => { const plan = f.make(); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan); const metadata = json(path.join(dir, "run-metadata.json")); metadata.budget = null; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /budget/u); });
+  await legacyImportTest("Cloudflare refuses unbounded or over-budget campaign evidence", async (f) => { const plan = f.make(); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan); const metadata = json(path.join(dir, "run-metadata.json")); metadata.budget = null; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /budget/u); });
   await test("CLI save cannot traverse an external symlink into the target", (f) => { const shortcut = path.join(f.outputRoot, "into-target"); fs.symlinkSync(f.target, shortcut, "dir"); const result = spawnSync(process.execPath, [path.join(kit, "boilerplate/skills/security-gate/scripts/security-gate.mjs"), "plan", "--target", f.target, "--ai-surface", "codex", "--trigger", "release", "--output-root", f.outputRoot, "--save", path.join(shortcut, "leaked-plan.json")], { encoding: "utf8" }); assert.equal(result.status, 1); assert(!fs.existsSync(path.join(f.target, "leaked-plan.json"))); });
-  await test("Cloudflare reimport preserves audit age and rejects missing/future dates", async (f) => { const plan = f.make(); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan); const file = path.join(dir, "run-metadata.json"); const metadata = json(file); metadata.completed_at = "2000-01-01T00:00:00Z"; put(dir, "run-metadata.json", metadata); const result = importCloudflare(plan, dir, plan.integrity); assert.equal(result.completedAt, metadata.completed_at); assert(evaluate(plan, { cloudflare: result, osv: evidenceResult(f, plan, "osv") }).blocked.some((reason) => reason.includes("stale evidence"))); delete metadata.completed_at; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /completion time/u); metadata.completed_at = "2999-01-01T00:00:00Z"; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /completion time/u); });
+  await legacyImportTest("Cloudflare reimport preserves audit age and rejects missing/future dates", async (f) => { const plan = f.make(); await installProvider(plan, "cloudflare", plan.integrity, f.fetch); const dir = cfReport(f, plan); const file = path.join(dir, "run-metadata.json"); const metadata = json(file); metadata.completed_at = "2000-01-01T00:00:00Z"; put(dir, "run-metadata.json", metadata); const result = importCloudflare(plan, dir, plan.integrity); assert.equal(result.completedAt, metadata.completed_at); assert(evaluate(plan, { cloudflare: result, osv: evidenceResult(f, plan, "osv") }).blocked.some((reason) => reason.includes("stale evidence"))); delete metadata.completed_at; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /completion time/u); metadata.completed_at = "2999-01-01T00:00:00Z"; put(dir, "run-metadata.json", metadata); assert.throws(() => importCloudflare(plan, dir, plan.integrity), /completion time/u); });
   await test("legacy feature preserves custom content and reruns idempotently", (f) => {
     put(f.target, "AGENTS.md", "Project rules\n");
     put(f.target, "docs/BOOTSTRAP_ADOPTION.md", "# Adoption\n");

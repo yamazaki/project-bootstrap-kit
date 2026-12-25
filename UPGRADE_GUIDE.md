@@ -4,6 +4,14 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.21.0 コード監査の開始判定と実測
+
+development の各 surface で security-gate 一式（新規 scripts/audit-run.mjs を含む）と SECURITY_ASSURANCE.md を通常の state scan / plan で確認し、固有変更を保持して apply、再 scan する。state なしの既導入先は同じ範囲を手動統合する。方針 JSON と profile の再導入は不要。
+
+次のコード監査では依頼側と実行側をともに更新し、Git の依頼版を固定する。新計画と preflight を使い、親が初回送信前に start-audit を開始し、同一プロセスで終了まで計測する。親側の試行記録と実行記録の識別値を別途保存し、提出前に check-cloudflare、受領時に import-cloudflare で照合する。コマンド例は security-gate の references/commands.md を参照。準備と OSV だけの利用に実行票は不要。
+
+旧計画・原本・判定をそのまま保管する。新しい照合に必要な証跡は次の実行から取得し、過去の記録に追加しない。復旧時は文書・skill・state・baseline を同じ退避点に戻し、新旧の証跡を分けて保持する。
+
 ## v0.20.0 コード監査の予算と実績
 
 development の各 surface で security-gate 一式と SECURITY_ASSURANCE.md・JSON を通常の state scan / plan で確認し、独自設定を保って apply 後に再 scan する。state なしの既導入先は同じ範囲を手動統合する。profile の再導入は不要。既存の maxSeconds と maxAgentInvocations はそのまま使える。全体監査専用の codeAuditMaxSeconds は任意。maxAdditionalCostYen の省略時は0円。
