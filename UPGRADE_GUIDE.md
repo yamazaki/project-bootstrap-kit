@@ -4,6 +4,14 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.23.0 外部受領の事前確認と個別判断
+
+両側の development で各 surface の security-gate 一式と SECURITY_ASSURANCE.md を通常の state scan / plan、固有差分の確認、apply、再 scan で更新する。state がない場合は同範囲を手動統合する。既存の方針 JSON と profile は保持する。復旧する場合は文書、skill、state、baseline を同時に戻す。
+
+外部監査の実行側は依頼票の到着前から readiness --intent external-static を使う。票を受け取ったら plan --intent external-static --request で実行計画を作成し、readiness と start-audit にも同じ意図と票を指定する。単独利用は従来どおり。旧記録の未実施工程は不明のまま保持する。
+
+既存の個別受容は gate で再評価する。方針の責任者と一致しないもの、結果完了からの有効期間（コードは baselineMaxAgeHours、依存は dependencyMaxAgeHours）を超えるものは要再確認。修正または新たな明示判断が必要。旧原本や期限は変更しない。
+
 ## v0.22.0 外部静的監査の役割分担
 
 development の依頼側・実行側で security-gate 一式と SECURITY_ASSURANCE.md を更新する。各 surface で通常の state scan / plan、固有変更の確認、apply、再 scan を行う。state なしの場合は同じ範囲を手動統合する。方針 JSON、provider、profile の変更は不要。

@@ -247,6 +247,90 @@ try {
     assert.equal(report.assessment.needsValidation, null);
     assert(report.actions.some(i => i.action === "obtain_valid_audit"));
   });
+  await test("external intent stops before dispatch and distinguishes request, role and source drift", async f => {
+    const initial = await setupRun(f);
+    const before = fs.readdirSync(f.outputRoot);
+    const cli = (...args) => spawnSync(process.execPath, [gateCli, ...args], { encoding: "utf8", input: "" });
+    const wait = cli("readiness", "--intent", "external-static");
+    assert.match(cli("plan", "--intent", "external-static", "--save", path.join(f.outputRoot, "none")).stderr, /provide_request/u);
+    assert.equal(wait.status, 2);
+    assert.equal(JSON.parse(wait.stdout).issues[0].action, "provide_request");
+    assert.deepEqual(fs.readdirSync(f.outputRoot), before);
+    const makeRequest = () => preflight(f.make({ auditRole: "receive-static", estimate: initial.auditBudget.estimate, capabilities: {} }));
+    const request = makeRequest(), other = makeRequest();
+    const opts = { request, estimate: null };
+    const exec = f.make(opts);
+    const actions = (p, r) => readiness(p, r, true).issues.map(i => i.action);
+    assert(actions(initial, request).includes("plan_from_receiver_request"));
+    const stopped = cli("start-audit", "--intent", "external-static", "--plan", put(f.outputRoot, "single", initial));
+    assert.match(stopped.stderr, /plan_from_receiver_request/u);
+    assert(actions(exec).includes("provide_request"));
+    assert(actions(exec, other).includes("use_original_request"));
+    assert(actions(exec, { ...request, scopes: [] }).includes("provide_valid_receiver_request"));
+    assert(readiness(exec, request, true).externalReady);
+    const check = cli("readiness", "--intent", "external-static", "--plan", put(f.outputRoot, "exec", exec),
+      "--request", put(f.outputRoot, "req", request));
+    assert.equal(check.status, 0, check.stderr);
+    assert(JSON.parse(check.stdout).externalReady);
+    assert(!readiness(initial).externalReady);
+    put(f.target, "generated.txt", "extra");
+    assert.deepEqual(readiness(exec, request).localChanges, { added: 1, removed: 0, content: 0 });
+    const added = f.make(opts);
+    const diff = readiness(added, request);
+    assert(!diff.externalReady);
+    assert.equal(diff.comparison.added, null);
+    assert.equal(diff.comparison.breakdown, "unavailable_from_digests");
+    fs.unlinkSync(path.join(f.target, "generated.txt"));
+    put(f.target, "src/api.js", "changed");
+    assert.deepEqual(readiness(added, request).localChanges, { added: 0, removed: 1, content: 1 });
+    const changed = readiness(f.make(opts), request);
+    assert(changed.comparison.sameFiles && !changed.comparison.sameContents && !changed.externalReady);
+    assert.equal(changed.comparison.content, null);
+  });
+  await test("mock clock preserves unfinished final checks without creating an import receipt", async f => {
+    const plan = await setupRun(f), request = preflight(plan);
+    const session = startAudit(plan, plan.integrity, plan.sourceIdentity.commit, request, authorization(plan, request));
+    const before = fs.readdirSync(f.outputRoot);
+    const original = process.hrtime.bigint;
+    try {
+      const tick = original();
+      process.hrtime.bigint = () => tick + 55000000000n;
+      assert(session.canFinish(1));
+      assert(!session.canFinish(6));
+      process.hrtime.bigint = () => tick + 61000000000n;
+      const run = session.finish(f.outputRoot);
+      assert.equal(run.status, "incomplete");
+      assert.equal(run.stopReason, "time");
+      assert.deepEqual(run.pending, ["validate_reports", "recheck_source"]);
+      assert.throws(() => staticMetadata(plan, session.ticket, run), /Cannot finalize/u);
+      assert.throws(() => session.finish(f.outputRoot), /closed/u);
+    } finally { process.hrtime.bigint = original; }
+    assert.deepEqual(fs.readdirSync(f.outputRoot), before);
+  });
+  await test("finding decisions require the policy owner and provider lifetime on creation and read", f => {
+    put(f.target, "package-lock.json", {});
+    const plan = f.make();
+    for (const provider of ["cloudflare", "osv"]) {
+      const finding = { id: "issue", verdict: "confirmed", severity: "medium" };
+      const runs = { osv: evidenceResult(f, plan, "osv"), cloudflare: evidenceResult(f, plan, "cloudflare") };
+      const result = runs[provider] = evidenceResult(f, plan, provider, [finding]);
+      const hours = provider === "osv" ? plan.policy.dependencyMaxAgeHours : plan.policy.baselineMaxAgeHours;
+      const limit = Date.parse(result.completedAt) + hours * 3600000;
+      const create = time => acceptFindings(plan, provider, result, ["issue"], "reviewed", new Date(time).toISOString(), plan.integrity, "control");
+      assert.throws(() => create(limit + 1), /bounded/u);
+      const [decision] = create(limit);
+      const state = patch => evaluate(plan, runs, new Date(), [{ ...decision, ...patch }]).state;
+      assert.equal(state({}), "READY");
+      assert.equal(state({ owner: "other" }), "REVIEW_REQUIRED");
+      assert.equal(state({ expiresAt: new Date(limit + 1).toISOString() }), "REVIEW_REQUIRED");
+      assert.equal(state({ expiresAt: new Date().toISOString() }), "REVIEW_REQUIRED");
+      const next = f.make();
+      const rebound = reuseResult(next, plan, result, next.integrity);
+      const other = provider === "osv" ? "cloudflare" : "osv";
+      const fresh = { [provider]: rebound, [other]: evidenceResult(f, next, other) };
+      assert.equal(evaluate(next, fresh, new Date(), [decision]).state, "REVIEW_REQUIRED");
+    }
+  });
   await test("receiver without execution capabilities imports only its own static request", async f => {
     const estimate = (await setupRun(f)).auditBudget.estimate;
     const receiver = () => f.make({ estimate, auditRole: "receive-static", capabilities: {} });

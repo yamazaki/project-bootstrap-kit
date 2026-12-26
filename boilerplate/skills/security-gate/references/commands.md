@@ -13,6 +13,17 @@ node <skill>/scripts/security-gate.mjs gate --plan <external-plan.json> --osv-re
 
 ## Delegating a static audit
 
+| Actor | Input and action | Hand off |
+| --- | --- | --- |
+| Receiver | Pin the revision, agree on scope and estimate, plan with --audit-role receive-static | Approved preflight and expected commit through a private channel |
+| Executor waiting for the request | Run readiness --intent external-static alone. Exit 2 means wait. This writes nothing. | Ask the receiver for the original request. Do not start a combined campaign. |
+| Executor with request | Use --intent external-static on plan, readiness and start-audit with the same --request. Check externalReady, authorization and expected commit. | After check-cloudflare send untouched originals privately. Supply the parent digest separately. |
+| Receiver | Import under the original receiving plan, check findings and OSV with gate | Give the owner unresolved decisions only |
+
+Explicit external readiness exits 0 only for a compatible execution plan. Exit 2 reports issues with owner/action. Exit 1 indicates an operation error. Without explicit intent a standalone plan cannot know a remote receiver exists. No readiness result grants permission.
+
+For a mismatch, comparison uses aggregate file and content digests. A null count means unknown. On each checkout run `git status --short --untracked-files=all` and compare the private plan with a fresh local snapshot using `diagnose --plan <new-local-plan> --previous-plan <prior-local-plan>`. Check changes.files.added, removed and content. An outdated execution plan can also report localChanges directly in readiness. Missing details stay unknown. Review generated and ignored outputs explicitly. Do not transfer plans, ignore all untracked files or edit digests.
+
 Use this optional workflow when a developer receives a separate auditor's work. Both sides need the updated gate, matching source and policy, and the verified pinned bundle for validation. The receiver needs no reviewer sessions or skill recognition. The executor needs both. Neither role permits running target code. Keep the original combined workflow below for other cases.
 
 1. The auditor estimates the campaign including final checks. The owner reviews scope, recipient, transfer conditions and spending. The developer enters the agreed estimate once. Keep all local paths private. Use the actual surface and trigger on each side.
@@ -27,11 +38,11 @@ node <skill>/scripts/security-gate.mjs preflight --plan <private>/receive.json -
 3. Transfer only the reviewed request through the authorized private channel alongside access to the approved revision. Both parties review required and excluded IDs in the matching policy. The executor checks the request against the actual authorization before reading the requested scope. The request supplies the estimate and scope. The local plan recomputes the snapshot, policy and tool identity.
 
 ```text
-node <skill>/scripts/security-gate.mjs plan --request <request.json> --target <checkout> --ai-surface codex --trigger release --output-root <private> --capabilities <observed.json> --save <private>/execute.json
-node <skill>/scripts/security-gate.mjs readiness --plan <private>/execute.json --request <request.json>
+node <skill>/scripts/security-gate.mjs plan --intent external-static --request <request.json> --target <checkout> --ai-surface codex --trigger release --output-root <private> --capabilities <observed.json> --save <private>/execute.json
+node <skill>/scripts/security-gate.mjs readiness --intent external-static --plan <private>/execute.json --request <request.json>
 ```
 
-4. Continue at step 3 below with mode static. Use the same request for start-audit. The executor runs check-cloudflare. Only the receiver imports against the original receiving plan. Obtain the parent digest independently. Never send either entire plan. An extra manifest or ZIP is optional.
+4. Continue at step 3 below with mode static. Add `--intent external-static` to the start-audit example and use the same request. The executor runs check-cloudflare. Only the receiver imports against the original receiving plan. Obtain the parent digest independently. Never send either entire plan. An extra manifest or ZIP is optional.
 5. To avoid retyping measurements, after finishing all review phases and observing the stated policy and absence of target execution, the parent can replace the ordinary finish event with this one.
 
 ```json
@@ -77,6 +88,8 @@ The parent sends one JSON object per line. The process records times and reserva
 ```
 
 Use unique request IDs. Wait for accepted before each send. Reserve the remaining wall time needed for all concurrent work and finalization, and the maximum extra cost for this attempt. Outstanding cost reservations count toward the limit. Record the actual agent ID at end (optional only for refused). Two distinct successful non-parent sessions are the minimum observable separation. Check assignment and independence against the parent log separately. The coordinator must cancel outstanding work on refusal, timeout or interruption. To stop explicitly send `{"event":"stop","reason":"other"}` using time, calls, cost or other. EOF, termination and unfinished calls prevent completion. A lost process cannot be resumed or reconstructed from estimates.
+
+If the remaining time cannot cover final validation, send `{"event":"stop","reason":"time"}`. Optionally supply a positive reserveSeconds estimate on finish to check remaining time before finalization. An insufficient reservation stops the run. Read status, stopReason and pending in audit-run.json. The latter lists unfinished report validation and source recheck steps. An incomplete run is distinct from an import rejection. Preserve it and do not retry automatically, splice attempts or extend the deadline. Missing pending in older records means unknown.
 
 After the last content review, place architecture.md, coverage-ledger.json, findings.json, REPORT.md, FINDINGS-DETAIL.md and NEEDS-VALIDATION.md in run-01 and send `{"event":"finish"}`. The process includes both pinned validators, source recheck and report hashing in the interval, writes audit-run.json and emits runDigest, completed_at and duration_seconds. Preserve the digest in the trusted parent log separately from the report. Finalize the original run-metadata.json once, using those times, the ticket fields above and the actual attempts in send order. Only a complete parent record permits complete metadata. On interruption keep incomplete status and the reason.
 
@@ -137,7 +150,7 @@ Pass the file from `run-osv --save` directly to `gate --osv-result`, including f
 ## Owner decisions and reuse
 
 - `no-dependencies --plan <plan> --reason <reviewed-reason> --approve-plan <digest> --save <private-result>` records an owner-reviewed inventory only when no planned inputs or unresolved common package manifests exist. It is distinct from a zero-package OSV scan.
-- `accept-findings --plan <plan> --provider <cloudflare|osv> --result <result> --finding <id> --reason <reason> --mitigation <control> --expires <ISO-time> --approve-plan <digest> --save <private-decisions>` accepts only identified non-high/critical findings with owner, mitigation and a bounded expiry. Pass the saved array to `gate --decisions <path>`. This is an explicit human decision, not an automatic suppression rule; it cannot waive execution/coverage failure or needs-validation boundaries.
+- `accept-findings --plan <plan> --provider <cloudflare|osv> --result <result> --finding <id> --reason <reason> --mitigation <control> --expires <ISO-time> --approve-plan <digest> --save <private-decisions>` accepts only identified non-high/critical findings with owner, mitigation and a bounded expiry. At creation and gate evaluation the owner must match the policy exactly. Expiry must be in the future and no later than result.completedAt plus baselineMaxAgeHours for code or dependencyMaxAgeHours for OSV. Database freshness is also checked separately. Rebinding evidence never transfers a decision. Pass the saved array to `gate --decisions <path>`. This is an explicit human decision, not an automatic suppression rule; it cannot waive execution/coverage failure or needs-validation boundaries.
 - `reuse --plan <new-plan> --previous-plan <prior-plan> --result <prior-result> --approve-plan <new-digest> --save <private-result>` rebinds compatible same-source evidence without refreshing its completion/DB date. Code evidence can survive a DB-only update; dependency evidence cannot silently do so. Review actual prior execution and source equivalence before authorizing reuse.
 - Local packages classified by OSV with `source=LOCAL` are a coverage gap until reviewed; OSV does not match those packages against advisories. Severity preserves named provider values (including MODERATE) and matching numeric group CVSS classifications. Missing severity stays unknown.
 

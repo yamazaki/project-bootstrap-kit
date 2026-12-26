@@ -16,13 +16,13 @@ export async function main(argv) {
   const evidenceKeys = ["cloudflare-receipt", "cloudflare-result", "osv-result", "decisions"];
   const options = {
     "audit-stats": ["record"],
-    readiness: ["plan", "request"],
-    plan: ["audit-role", "request", "estimate", "target", "ai-surface", "trigger", "output-root", "network", "scope", "input", "capabilities", "database-root", "database-at"],
+    readiness: ["plan", "request", "intent"],
+    plan: ["intent", "audit-role", "request", "estimate", "target", "ai-surface", "trigger", "output-root", "network", "scope", "input", "capabilities", "database-root", "database-at"],
     preflight: ["plan"],
     install: ["plan", "approve-plan", "provider"],
     "run-osv": ["plan", "approve-plan", "database-root", "database-at"],
     "import-osv": ["plan", "approve-plan", "report"],
-    "start-audit": ["plan", "approve-plan", "expected-commit", "request", "authorization", "directory"],
+    "start-audit": ["intent", "plan", "approve-plan", "expected-commit", "request", "authorization", "directory"],
     "check-cloudflare": ["plan", "approve-plan", "report", "run-digest"],
     "import-cloudflare": ["plan", "approve-plan", "report", "run-digest"],
     "no-dependencies": ["plan", "approve-plan", "reason"],
@@ -38,22 +38,34 @@ export async function main(argv) {
     if (!argv[i]?.startsWith("--") || !allowed.has(key) || argv[i + 1] === undefined || argv[i + 1].startsWith("--") || (args[key] !== undefined && !repeated.has(key))) fail("Unknown, duplicate, or missing option.");
     if (repeated.has(key)) (args[key] ??= []).push(argv[i + 1]); else args[key] = argv[i + 1];
   }
+  if (args.intent !== undefined && args.intent !== "external-static") fail("Expected --intent external-static.");
+  const external = args.intent === "external-static";
   let value;
   if (command === "audit-stats") value = auditStats((args.record ?? []).map(file => json(path.resolve(file))));
   else if (command === "plan") {
+    if (external && !args.request) fail("receiver: provide_request. Use readiness --intent external-static while waiting.");
     if (args.request && (args.scope || args.estimate || args["audit-role"])) fail("The request supplies scope, estimate and execution role.");
     value = createPlan({ auditRole: args["audit-role"], request: args.request ? json(path.resolve(args.request)) : undefined, estimate: args.estimate ? json(path.resolve(args.estimate)) : null, target: args.target, surface: args["ai-surface"], trigger: args.trigger, scopes: args.scope, outputRoot: args["output-root"], network: args.network, inputs: args.input, capabilities: args.capabilities ? json(path.resolve(args.capabilities)) : {}, databaseRoot: args["database-root"], databaseAt: args["database-at"] });
+  } else if (command === "readiness" && external && !args.plan) {
+    value = readiness(null, args.request ? json(path.resolve(args.request)) : undefined, true);
   } else {
     if (!args.plan) fail("Missing --plan.");
     const plan = json(path.resolve(args.plan)); const approval = args["approve-plan"];
-    if (command === "readiness") value = readiness(plan, args.request ? json(path.resolve(args.request)) : undefined);
+    if (command === "readiness") value = readiness(plan, args.request ? json(path.resolve(args.request)) : undefined, external);
     else if (command === "preflight") value = preflight(plan);
     else if (command === "install") value = await installProvider(plan, args.provider, approval);
     else if (command === "run-osv") value = runOsv(plan, approval, { databaseRoot: args["database-root"], databaseAt: args["database-at"] });
     else if (command === "import-osv") value = importOsv(plan, args.report, approval);
     else if (command === "start-audit") {
+      if (external && plan.auditRole !== "execute-static") fail("executor: plan_from_receiver_request");
+      if (external && !args.request) fail("receiver: provide_request");
       if (!args.request || !args.authorization) fail("Missing --request or --authorization. No audit started.");
-      return monitorAudit(plan, approval, args["expected-commit"], json(path.resolve(args.request)),
+      const request = json(path.resolve(args.request));
+      if (external || plan.auditRole === "execute-static") {
+        const check = readiness(plan, request, true);
+        if (!check.externalReady) fail(check.issues.map(i => i.owner + ": " + i.action).join(", "));
+      }
+      return monitorAudit(plan, approval, args["expected-commit"], request,
         json(path.resolve(args.authorization)), args.directory);
     }
     else if (command === "check-cloudflare") value = checkCloudflare(plan, args.report, approval, args["run-digest"]);
@@ -83,6 +95,7 @@ export async function main(argv) {
     writeExclusive(parent, path.basename(destination), value);
   }
   console.log(JSON.stringify(value, null, 2));
+  if (command === "readiness" && external && !value.externalReady) process.exitCode = 2;
   if (command === "gate" && value.state !== "READY") process.exitCode = 2;
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main(process.argv.slice(2)).catch((error) => { console.error(error instanceof WorkflowError ? error.message : "Security workflow stopped. Review paths, plan freshness, authorization, tool integrity, capabilities and private evidence; no publish action was performed."); process.exitCode = 1; });

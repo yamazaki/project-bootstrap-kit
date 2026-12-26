@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { WorkflowError, checkSeal, digest, fail, installed, installGroups, preflight, readFile, relative, requireApproval, safePath, seal, writeExclusive } from "./security-lib.mjs";
+import { WorkflowError, checkSeal, digest, fail, installed, installGroups, localChanges, preflight, readFile, relative, requireApproval, safePath, seal, writeExclusive } from "./security-lib.mjs";
 
 export const contentNames = ["architecture.md", "coverage-ledger.json", "findings.json", "REPORT.md", "FINDINGS-DETAIL.md", "NEEDS-VALIDATION.md"];
 const label = s => typeof s === "string" && s.trim() === s && s.length > 0 && s.length <= 256;
@@ -39,8 +39,18 @@ function compatible(a, b) {
 }
 
 // Advisory only. Never infer consent or dispatch work from a readiness result.
-export function readiness(plan, request) {
-  const local = preflight(plan);
+export function readiness(plan, request, external = false) {
+  const delegated = external || plan?.auditRole === "execute-static";
+  if (!plan && external) return { advisoryOnly: true, externalReady: false,
+    issues: [request ? { owner: "executor", action: "plan_from_receiver_request" }
+      : { owner: "receiver", action: "provide_request" }], next: "resolve_issues" };
+  let local;
+  try { local = preflight(plan); }
+  catch (error) {
+    if (!delegated || !(error instanceof WorkflowError) || !error.message.startsWith("Stale source/policy")) throw error;
+    return { advisoryOnly: true, externalReady: false, localChanges: localChanges(plan),
+      issues: [{ owner: "executor", action: "review_local_drift_and_replan" }], next: "resolve_issues" };
+  }
   const issues = [];
   const receiving = plan.auditRole === "receive-static";
   const actor = receiving ? "receiver" : "executor";
@@ -51,11 +61,31 @@ export function readiness(plan, request) {
   if (!receiving && !local.independentAgents) need(actor, "verify_independent_sessions");
   if (!receiving && !local.skillRecognized) need(actor, "verify_skill_recognition");
   if (installed(plan.target, plan.surface, plan.providers.cloudflare.lock) !== "ready") need(actor, "verify_pinned_bundle");
-  if (plan.auditRole === "execute-static") {
-    if (request) checkSeal(request);
-    if (!request || request.integrity !== plan.requestDigest || !compatible(request, local)) need("coordinator", "align_request_and_checkout");
-  } else if (request) fail("Only execution plans take a static request here.");
-  return { advisoryOnly: true, role: plan.auditRole ?? "combined", issues,
+  let comparison = null;
+  if (delegated) {
+    if (plan.auditRole !== "execute-static") need("executor", "plan_from_receiver_request");
+    if (!request) need("receiver", "provide_request");
+    else {
+      let valid = true;
+      try { checkSeal(request); } catch { valid = false; }
+      if (!valid || request.kind !== local.kind || request.auditRole !== "receive-static" || !hash(request.planDigest) ||
+          !request.sourceIdentity?.commit || !request.auditBudget?.estimate) need("receiver", "provide_valid_receiver_request");
+      else if (plan.auditRole === "execute-static" && request.integrity !== plan.requestDigest) need("executor", "use_original_request");
+      else {
+        const sameFiles = request.sourceIdentity.files === local.sourceIdentity?.files;
+        const sameContents = request.sourceIdentity.contents === local.sourceIdentity?.contents;
+        const sameCommit = request.sourceIdentity.commit === local.sourceIdentity?.commit;
+        comparison = { sameCommit, sameFiles, sameContents, added: sameFiles ? 0 : null,
+          removed: sameFiles ? 0 : null, content: sameFiles && sameContents ? 0 : null,
+          breakdown: sameFiles && sameContents ? "identical" : "unavailable_from_digests" };
+        if (!sameCommit) need("executor", "align_git_commit");
+        if (!sameFiles || !sameContents) need("executor", "compare_local_snapshots_including_untracked");
+        if (sameCommit && sameFiles && sameContents && !compatible(request, local)) need("coordinator", "align_scope_policy_tool_and_budget");
+      }
+    }
+  } else if (request) need("executor", "plan_from_receiver_request");
+  return { advisoryOnly: true, role: plan.auditRole ?? "combined", issues, comparison,
+    externalReady: delegated && issues.length === 0,
     next: issues.length ? "resolve_issues" : receiving ? "review_and_share_preflight" : "verify_authorization_before_start" };
 }
 
@@ -115,16 +145,23 @@ export function startAudit(plan, approval, expectedCommit, request, authorizatio
     if (closed) fail("run_closed");
     closed = true;
     let contentDigest = null, endPreflight = null;
+    const pending = ["validate_reports", "recheck_source"];
+    if (!stopReason && elapsed() > budget.maxSeconds * 1000) stopReason = "time";
     try {
       if (installed(plan.target, plan.surface, plan.providers.cloudflare.lock) !== "ready") fail("tool_changed");
-      contentDigest = contents(root);
       if (!stopReason) {
+        contentDigest = contents(root);
         const reasons = [];
         validateContent(plan, root, contentNames, reasons);
         if (reasons.length || contents(root) !== contentDigest) stopReason = "content_validation_failed";
+        pending.shift();
+        if (!stopReason && elapsed() > budget.maxSeconds * 1000) stopReason = "time";
+        if (!stopReason) {
+          endPreflight = preflight(plan).integrity;
+          if (endPreflight !== local.integrity || installed(plan.target, plan.surface, plan.providers.cloudflare.lock) !== "ready") stopReason = "source_or_tool_changed";
+          pending.shift();
+        }
       }
-      endPreflight = preflight(plan).integrity;
-      if (endPreflight !== local.integrity || installed(plan.target, plan.surface, plan.providers.cloudflare.lock) !== "ready") stopReason ??= "source_or_tool_changed";
     } catch { stopReason ??= "report_or_source_unavailable"; }
     const completedAt = new Date().toISOString(), elapsedMs = elapsed();
     if (committed > budget.estimate.approvedAdditionalCostYen) stopReason ??= "cost";
@@ -133,9 +170,10 @@ export function startAudit(plan, approval, expectedCommit, request, authorizatio
     if (!attempts.length || attempts.some(a => !a.endedAt)) stopReason ??= "unfinished_attempt";
     if (!separated(attempts, ticket)) stopReason ??= "independence_unverified";
     return seal({ kind: "audit-run-v1", ticketDigest: ticket.integrity, completedAt, elapsedMs, attempts,
-      contentDigest, endPreflight, status: stopReason ? "incomplete" : "complete", stopReason });
+      contentDigest, endPreflight, pending, status: stopReason ? "incomplete" : "complete", stopReason });
   }
-  return { local, ticket, event, finish };
+  const canFinish = seconds => elapsed() + seconds * 1000 <= budget.maxSeconds * 1000;
+  return { local, ticket, event, finish, canFinish };
 }
 
 function separated(rows, ticket) {
@@ -169,7 +207,7 @@ export function verifyAuditRun(plan, metadata, local, execution, ticket, run, tr
       (ticket.mode === "static" && metadata.target_execution_performed !== false)) reasons.push("run_mode_mismatch");
   try { if (contents(root) !== run.contentDigest) reasons.push("content_mismatch"); }
   catch { reasons.push("content_unavailable"); }
-  if (run.status !== "complete" || run.stopReason !== null) reasons.push("incomplete_parent_run");
+  if (run.status !== "complete" || run.stopReason !== null || (run.pending !== undefined && (!Array.isArray(run.pending) || run.pending.length))) reasons.push("incomplete_parent_run");
   if (["calls", "time", "cost"].includes(run.stopReason) && !reasons.includes("budget_" + run.stopReason)) reasons.push("budget_" + run.stopReason);
   const start = utc(ticket.startedAt), end = utc(run.completedAt), wall = end - start;
   const validWall = Number.isFinite(wall) && wall >= 0 && end <= Date.now() + 60000 &&
@@ -244,7 +282,7 @@ export function monitorAudit(plan, approval, expected, request, authorization, d
       try { writeExclusive(root, "run-metadata.json", { ...details, ...staticMetadata(plan, session.ticket, run) }); }
       catch { process.exitCode = 1; emit({ status: "metadata_write_failed" }); return; }
     }
-    emit({ status: run.status, stopReason: run.stopReason, runDigest: run.integrity,
+    emit({ status: run.status, pending: run.pending, stopReason: run.stopReason, runDigest: run.integrity,
       completed_at: run.completedAt, duration_seconds: Math.ceil(run.elapsedMs / 1000) });
     if (run.status !== "complete") process.exitCode = 2;
   }
@@ -255,6 +293,10 @@ export function monitorAudit(plan, approval, expected, request, authorization, d
     let row;
     try { row = JSON.parse(line); } catch { close("invalid_event"); return; }
     if (row?.event === "finish") {
+      if (row.reserveSeconds !== undefined) {
+        if (!Number.isFinite(row.reserveSeconds) || row.reserveSeconds <= 0) return close("invalid_reservation");
+        if (!session.canFinish(row.reserveSeconds)) return close("time");
+      }
       if (row.generateMetadata === true && (session.ticket.mode !== "static" || row.target_execution_performed !== false ||
           row.execution_policy !== "sandboxed-source-and-local-only")) return close("missing_static_observation");
       if (row.generateMetadata === true && row.details !== undefined &&

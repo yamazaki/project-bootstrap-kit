@@ -118,3 +118,9 @@ READYは現在のscopeに対応する証跡が揃う状態。脆弱性不存在�
 監査を実行しない開発担当は `plan --audit-role receive-static` を使える。承認した見積もりを一度入力し、`readiness` で不足を確認してから非公開の preflight を渡す。実行側は `plan --request` にその記録を指定し、自分の担当分離とスキル認識を確認する。両側で固定ツールと対象を照合する。対象を実行する場合はこの方式を使わない。
 
 親の計測から静的監査の run-metadata.json を初回生成できる。手順と必要な観測は security-gate の references/commands.md を参照する。開発担当は原本と別経路で取得した親の識別値を確認して受領する。gate の assessment と actions で未検証、証跡、費用、担当を区別し、実環境の状況が不明なら別途確認する。diagnose の reviewReasons で再確認の理由をまとめ、変化のない前提の説明を繰り返さない。今回の結果に必要な判断は省略しない。
+
+### 外部からの依頼票を待つ実行担当
+
+`readiness --intent external-static` は計画なしでも読取専用で確認できる。依頼票が届くまで単独計画を使わない。受領側の票を読み込んだ実行計画で同じ意図を指定し、externalReady と別途の実行許可を確認する。具体例は security-gate の references/commands.md を参照。生成物を一律に除外しない。時間停止時は audit-run.json の stopReason と pending を確認し、未完了と不受理を分ける。
+
+指摘の個別受容は作成・読込とも方針の責任者に限定し、期限は現在より後かつ結果完了から当該検査の有効期間内とする。OSV の DB 鮮度は別途確認する。証跡を再利用しても以前の判断を引き継がない。

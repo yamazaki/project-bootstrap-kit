@@ -386,7 +386,15 @@ export function evaluate(plan, runs, now = new Date(), decisions = [], receipt) 
   } };
 }
 
-// Also used for historical evidence. Only evaluate() validates the live target.
+function validFindingDecision(plan, result, owner, expiresAt, now) {
+  const hours = result.provider === "osv" ? plan.policy.dependencyMaxAgeHours : plan.policy.baselineMaxAgeHours;
+  const expires = typeof expiresAt === "string" ? Date.parse(expiresAt) : NaN;
+  const completed = Date.parse(result.completedAt);
+  return plan.policy.owner?.trim() && owner === plan.policy.owner && expires > now &&
+    completed <= now + 60000 && expires <= completed + hours * 3600000;
+}
+
+// Historical evidence uses its own plan and the same evaluation time.
 function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = false) {
   const blocked = [], review = [];
   let coverage = null;
@@ -439,7 +447,7 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
       if (finding.verdict === "rejected") continue;
       if (["high", "critical"].includes(finding.severity) || finding.verdict === "needs_validation") blocked.push(`${id}: ${redactFindings ? "finding" : finding.id}`);
       else {
-        const accepted = decisions.some((decision) => decision && decision.kind !== "coverage" && decision.provider === id && decision.finding === finding.id && decision.resultDigest === result.integrity && decision.planDigest === plan.integrity && typeof decision.owner === "string" && decision.owner.trim() && typeof decision.reason === "string" && decision.reason.trim() && typeof decision.mitigation === "string" && decision.mitigation.trim() && Date.parse(decision.expiresAt) > now.getTime());
+        const accepted = decisions.some((decision) => decision && decision.kind !== "coverage" && decision.provider === id && decision.finding === finding.id && decision.resultDigest === result.integrity && decision.planDigest === plan.integrity && typeof decision.reason === "string" && decision.reason.trim() && typeof decision.mitigation === "string" && decision.mitigation.trim() && validFindingDecision(plan, result, decision.owner, decision.expiresAt, now.getTime()));
         if (!accepted) review.push(`${id}: ${redactFindings ? "finding" : finding.id}`);
       }
     }
@@ -450,7 +458,7 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
 }
 export function acceptFindings(plan, provider, result, ids, reason, expiresAt, approval, mitigation) {
   requireApproval(plan, approval); checkSeal(result);
-  if (!ROLES[provider] || result.provider !== provider || result.planDigest !== plan.integrity || result.state !== "complete" || !plan.policy.owner?.trim() || !reason?.trim() || !mitigation?.trim() || !Array.isArray(ids) || !ids.length || !(Date.parse(expiresAt) > Date.now()) || Date.parse(expiresAt) - Date.now() > plan.policy.baselineMaxAgeHours * 3600000) fail("Acceptance needs current results, owner, reason, mitigation, finding IDs and a bounded future expiry.");
+  if (!ROLES[provider] || result.provider !== provider || result.planDigest !== plan.integrity || result.state !== "complete" || !plan.policy.owner?.trim() || !reason?.trim() || !mitigation?.trim() || !Array.isArray(ids) || !ids.length || !validFindingDecision(plan, result, plan.policy.owner, expiresAt, Date.now())) fail("Acceptance needs current results, owner, reason, mitigation, finding IDs and a bounded future expiry.");
   return ids.map((id) => {
     const finding = result.findings.find((item) => item.id === id);
     if (!finding || finding.verdict === "needs_validation" || ["high", "critical"].includes(finding.severity)) fail("High/critical or unresolved boundary findings cannot be waived by this command.");
@@ -486,6 +494,14 @@ export function reuseResult(plan, previousPlan, result, approval) {
     return seal({ ...result, osvReuseVersion: 1, planDigest: plan.integrity, reusedFromPlan: previousPlan.integrity });
   }
   return seal({ ...result, planDigest: plan.integrity, reusedFromPlan: previousPlan.integrity });
+}
+
+export function localChanges(plan) {
+  checkSeal(plan);
+  const counts = fileChanges(plan, snapshot(plan.target, plan.scopes));
+  if (!counts) return null;
+  const { added, removed, content } = counts;
+  return { added, removed, content };
 }
 
 function fileChanges(previous, current) {
