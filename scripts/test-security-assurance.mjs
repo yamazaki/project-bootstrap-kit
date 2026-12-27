@@ -5,7 +5,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { acceptFindings, auditStats, createPlan, coverageSummary, diagnose, preflight, digest, evaluate, installed, json, readFile, reuseResult, safePath, seal, validatePlan } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
+import { reviewExternal, includeExternal, snapshot, acceptFindings, auditStats, createPlan, coverageSummary, diagnose, preflight, digest, evaluate, installed, json, readFile, reuseResult, safePath, seal, validatePlan } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
 import { installProvider } from "../boilerplate/skills/security-gate/scripts/install.mjs";
 import { startAudit, readiness, staticMetadata } from "../boilerplate/skills/security-gate/scripts/audit-run.mjs";
 import { checkCloudflare, importCloudflare, importOsv, noDependencies, normalizeOsv, runOsv } from "../boilerplate/skills/security-gate/scripts/providers.mjs";
@@ -105,6 +105,79 @@ function runFixture(f, plan, request = preflight(plan)) {
 }
 const gateCli = path.join(kit, "boilerplate/skills/security-gate/scripts/security-gate.mjs");
 try {
+  await test("external material binds local review without a request or estimate", f => {
+    for (const args of [["init", "-q"], ["add", "."], ["commit", "-qm", "fixture"]]) {
+      assert.equal(spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgsign=false", ...args], { cwd: f.target }).status, 0);
+    }
+    const plan = f.make({ estimate: null });
+    const report = put(f.outputRoot, "original", "synthetic report");
+    const files = snapshot(f.target, ["."]).entries;
+    const extra = Array.from({ length: 43 }, (_, i) => ({ path: "dist/" + i, hash: digest(String(i)),
+      generated: true, distributed: false, basis: "build manifest and package inventory" }));
+    const review = { reportDigest: digest("synthetic report"), owner: plan.policy.owner, ownerConfirmation: "record",
+      auditor: "fixture", independence: "separate organization record", channel: "owner archive", toolVersion: "fixture 1",
+      method: "static", scope: "all", exclusions: "none", scopeReview: "inventory", fullCoverage: true,
+      completedAt: new Date().toISOString(), completed: true, commit: plan.sourceIdentity.commit, files: [...files, ...extra],
+      findingReview: "checked all rows", unverified: [], findings: [] };
+    const inspect = changes => reviewExternal(plan, report, { ...review, ...changes });
+    const preview = inspect({});
+    assert.equal(preview.material, "pending");
+    assert.equal(preview.differences.generated.length, 43);
+    const accepted = reviewExternal(plan, report, review, preview.binding);
+    assert.deepEqual(accepted.blockers, []);
+    assert.equal(accepted.priorAuthorization, "unverified");
+    assert.equal(includeExternal(evaluate(plan, {}), plan, [accepted]).state, "BLOCKED");
+    const ready = () => ({ state: "READY", blocked: [], actions: [], assessment: { progress: { overall: "READY" } } });
+    assert.equal(includeExternal(ready(), plan, [accepted]).state, "READY");
+    assert.equal(includeExternal(ready(), plan, [accepted], new Date(Date.now() + 31 * 86400000)).state, "BLOCKED");
+    assert.throws(() => includeExternal(ready(), plan, [{ ...accepted, findings: [{}] }]));
+    assert.throws(() => includeExternal(ready(), f.make(), [accepted]));
+    for (const key of ["ownerConfirmation", "independence", "channel", "reportDigest", "owner"]) {
+      assert.equal(inspect({ [key]: null }).material, "held");
+    }
+    assert.throws(() => reviewExternal(plan, report, { ...review, scope: "changed" }, preview.binding));
+    assert.throws(() => inspect({ files: [...files, files[0]] }));
+    assert.throws(() => inspect({ files: [{ ...files[0], path: "../bad" }] }));
+    const diff = inspect({ files: [{ ...files[1], hash: digest("changed") },
+      { ...extra[0], distributed: true }, { ...extra[1], basis: null }] }).differences;
+    assert(diff.missingTracked.includes(files[0].path));
+    assert.deepEqual(diff.changedTracked, [files[1].path]);
+    assert.deepEqual(diff.distributionImpact, ["dist/0"]);
+    assert(diff.unknown.includes("dist/1"));
+    assert(inspect({ files: null }).blockers.includes("file_identity"));
+    assert(inspect({ completedAt: "2020-01-01T00:00:00Z" }).blockers.includes("freshness"));
+    assert(inspect({ commit: "other" }).blockers.includes("commit"));
+    assert(inspect({ completedAt: "2099-02-30T00:00:00Z" }).blockers.includes("freshness"));
+    assert(inspect({ unverified: ["excluded path"] }).blockers.includes("unverified"));
+    assert(inspect({ fullCoverage: false }).blockers.includes("coverage"));
+    const critical = { id: "critical", severity: "critical", relation: "new", resolved: true, needsValidation: true, verification: "pending check" };
+    assert.equal(inspect({ findings: [critical] }).unresolved, 1);
+    const prior = { previousReport: digest("old"), previousId: "old-1", basis: "same location and cause" };
+    const fixed = { ...prior, id: "changed", relation: "improved", resolved: true, verification: "regression evidence" };
+    assert.equal(inspect({ findings: [fixed] }).unresolved, 0);
+    assert.equal(inspect({ findings: [{ ...fixed, relation: "recheck" }] }).unresolved, 1);
+    const findings = [{ id: "A", relation: "new" }, { id: "B", relation: "continuing", ...prior, accepted: true },
+      { id: "C", relation: "recheck" }];
+    const cli = (...args) => spawnSync(process.execPath, [gateCli, ...args], { encoding: "utf8" });
+    const input = put(f.outputRoot, "local", plan);
+    const save = path.join(f.outputRoot, "receipt");
+    const result = cli("review-external", "--plan", input, "--report", report, "--review",
+      put(f.outputRoot, "review", { ...review, findings }), "--accept-digest", inspect({ findings }).binding, "--save", save);
+    assert.equal(result.status, 0, result.stderr);
+    const material = json(save);
+    assert.equal(material.material, "accepted");
+    assert.equal(material.unresolved, 3);
+    assert.equal(material.findings[1].decisionInherited, false);
+    assert.equal(material.findings[2].relation, "unknown");
+    assert.equal(includeExternal(ready(), plan, [material]).state, "BLOCKED");
+    const gate = cli("gate", "--plan", input, "--external-material", save);
+    assert.equal(gate.status, 2);
+    assert(JSON.parse(gate.stdout).blocked.includes("external: unresolved_finding"));
+    put(f.outputRoot, "original", "other");
+    assert.equal(inspect({}).material, "held");
+    assert.throws(() => reviewExternal(plan, report, review, preview.binding));
+  });
   await test("no launch before requested version, capabilities, approval and estimate agree", async f => {
     const plan = await setupRun(f), request = preflight(plan), auth = authorization(plan, request);
     const expected = plan.sourceIdentity.commit;

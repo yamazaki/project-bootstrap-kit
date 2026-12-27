@@ -682,3 +682,120 @@ export function auditStats(records) {
   }
   return { missingUsage, groups: [...groups.values()] };
 }
+
+// Independent documentary evidence. Never convert it to a provider result.
+const documented = value => typeof value === "string" && !!value.trim() &&
+  !/^(?:unknown|unverified|不明|未確認)$/iu.test(value.trim());
+const sha256 = value => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+
+function compareExternalFiles(plan, files) {
+  const local = new Map(snapshot(plan.target, plan.scopes).entries.map(e => [e.path, e.hash]));
+  const remote = new Map();
+  for (const entry of files ?? []) {
+    const name = relative(entry.path);
+    if (remote.has(name) || !sha256(entry.hash)) fail("Invalid or duplicate external manifest entry.");
+    remote.set(name, entry);
+  }
+  const git = spawnSync("git", ["ls-tree", "-rz", "--name-only", "HEAD"], {
+    cwd: plan.target, timeout: 5000, maxBuffer: 16777216,
+    env: { PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+  });
+  const tracked = plan.sourceIdentity?.commit && git.status === 0
+    ? new Set(new TextDecoder("utf-8", { fatal: true }).decode(git.stdout).split("\0").filter(Boolean)) : null;
+  const diff = { trackedKnown: !!tracked, missingTracked: [], changedTracked: [], unknown: [],
+    expanded: [], reduced: [], generated: [], distributionImpact: [] };
+  if (!remote.size) return { ...diff, manifest: "unknown" };
+  for (const name of new Set([...(tracked ?? []), ...local.keys(), ...remote.keys()])) {
+    const entry = remote.get(name);
+    if (tracked?.has(name)) {
+      if (!entry) diff.missingTracked.push(name);
+      else if (!local.has(name)) diff.unknown.push(name);
+      else if (local.get(name) !== entry.hash) diff.changedTracked.push(name);
+    }
+    if (!entry) diff.reduced.push(name);
+    else if (!local.has(name)) {
+      diff.expanded.push(name);
+      if (!tracked || tracked.has(name) || entry.generated !== true || !documented(entry.basis)) diff.unknown.push(name);
+      else diff.generated.push(name);
+      if (entry.distributed === true) diff.distributionImpact.push(name);
+      else if (entry.distributed !== false || !documented(entry.basis)) diff.unknown.push(name);
+    } else if (!tracked?.has(name) && local.get(name) !== entry.hash) diff.unknown.push(name);
+  }
+  diff.unknown = [...new Set(diff.unknown)];
+  return { ...diff, manifest: "compared" };
+}
+
+export function reviewExternal(plan, report, review, acceptDigest, now = new Date()) {
+  validatePlan(plan, undefined, now);
+  if (!review || typeof review !== "object" || Array.isArray(review) ||
+      (review.files != null && !Array.isArray(review.files)) ||
+      (review.findings != null && !Array.isArray(review.findings))) fail("Expected a separate local review record.");
+  const reportDigest = digest(readFile(report));
+  const reviewDigest = digest(review);
+  const binding = digest([plan.integrity, reportDigest, reviewDigest]);
+  if (acceptDigest !== undefined && acceptDigest !== binding) fail("Review the current external material first.");
+  const verified = sha256(review.reportDigest) && reportDigest === review.reportDigest;
+  const gaps = [];
+  for (const key of ["channel", "ownerConfirmation", "auditor", "independence", "method",
+    "toolVersion", "scope", "exclusions", "scopeReview", "findingReview"]) {
+    if (!documented(review[key])) gaps.push(key);
+  }
+  if (!documented(plan.policy.owner) || review.owner !== plan.policy.owner) gaps.push("owner");
+  const reported = review.completed === true ? "complete" : review.completed === false ? "incomplete" : "unknown";
+  if (reported !== "complete") gaps.push("completion");
+  if (!plan.sourceIdentity?.commit || review.commit !== plan.sourceIdentity.commit) gaps.push("commit");
+  if (review.fullCoverage !== true || digest(plan.scopes) !== digest(["."])) gaps.push("coverage");
+  const completedAt = review.completedAt;
+  const day = typeof completedAt === "string" ? completedAt.slice(0, 10) : "";
+  if (!documented(completedAt) || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/u.test(completedAt) ||
+      !Number.isFinite(Date.parse(day)) || new Date(day).toISOString().slice(0, 10) !== day ||
+      Date.parse(completedAt) > now.getTime() || elapsedHours(completedAt, now) > plan.policy.baselineMaxAgeHours) gaps.push("freshness");
+  const differences = compareExternalFiles(plan, review.files);
+  if (!differences.trackedKnown || differences.manifest !== "compared") gaps.push("file_identity");
+  for (const key of ["missingTracked", "changedTracked", "reduced", "distributionImpact", "unknown"]) {
+    if (differences[key].length) gaps.push(key);
+  }
+  if (!Array.isArray(review.unverified) || review.unverified.length) gaps.push("unverified");
+  if (!Array.isArray(review.findings)) gaps.push("findings");
+  const ids = new Set();
+  const findings = (review.findings ?? []).map(row => {
+    if (!documented(row.id) || ids.has(row.id)) fail("Expected distinct original finding IDs.");
+    ids.add(row.id);
+    const linked = sha256(row.previousReport) && row.previousReport !== reportDigest && documented(row.previousId) && documented(row.basis);
+    const relation = row.relation === "new" && !row.previousId && !row.previousReport ? "new"
+      : linked && ["continuing", "improved", "recheck"].includes(row.relation) ? row.relation : "unknown";
+    const resolved = row.resolved === true && documented(row.verification) && row.needsValidation !== true && !["unknown", "recheck"].includes(relation);
+    if (!resolved) gaps.push("unresolved_finding");
+    return { id: row.id, relation, severity: row.severity, needsValidation: row.needsValidation, previousReport: row.previousReport, previousId: row.previousId,
+      basis: row.basis, resolved, verification: row.verification, decisionInherited: false };
+  });
+  const admissible = verified && !["channel", "ownerConfirmation", "owner", "auditor", "independence"].some(k => gaps.includes(k));
+  const accepted = admissible && acceptDigest === binding;
+  if (!verified) gaps.push("report_digest");
+  if (!accepted) gaps.push("material_not_accepted");
+  return seal({ kind: "external-material-v1", planDigest: plan.integrity, reportDigest, reviewDigest, binding,
+    reviewedAt: now.toISOString(), completedAt, priorRequest: "absent", priorAuthorization: "unverified",
+    reported, received: true, integrityCheck: verified ? "matched" : review.reportDigest ? "mismatch" : "unknown",
+    material: accepted ? "accepted" : admissible ? "pending" : "held",
+    differences, findings, blockers: [...new Set(gaps)], unresolved: findings.filter(row => !row.resolved).length,
+    externalTest: "not_granted", release: "not_granted", continueWork: ["independent_local_work", "remediation", "regression"] });
+}
+
+export function includeExternal(gate, plan, materials, now = new Date()) {
+  for (const item of materials) {
+    checkSeal(item);
+    if (item.kind !== "external-material-v1" || item.planDigest !== plan.integrity ||
+        item.binding !== digest([plan.integrity, item.reportDigest, item.reviewDigest]) ||
+        !Array.isArray(item.blockers)) fail("Invalid external material or different plan.");
+    const issues = new Set(item.blockers);
+    if (item.material !== "accepted" || item.integrityCheck !== "matched") issues.add("material_not_accepted");
+    if (item.findings.some(row => row.resolved !== true)) issues.add("unresolved_finding");
+    if (elapsedHours(item.completedAt, now) > plan.policy.baselineMaxAgeHours) issues.add("freshness");
+    if (issues.size) {
+      gate.blocked.push(...[...issues].map(reason => "external: " + reason));
+      gate.actions.push({ owner: "developer", action: "review_external_material", binding: item.binding });
+      gate.state = gate.assessment.progress.overall = "BLOCKED";
+    }
+  }
+  return gate;
+}

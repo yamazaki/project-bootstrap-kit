@@ -241,3 +241,33 @@ Only the two plans are required. Use --cloudflare-receipt or --previous-cloudfla
 - changes compares commits, snapshot, scope, policy, provider locks, inputs, network and offline database content and acquisition time. File counts include additions, removals, content and permission changes. Categories can overlap. A null commit comparison or file breakdown is unknown. Old plans and plans that would exceed the 16 MiB JSON limit may lack the inventory.
 - prior and current assess evidence at the same time. Inspect recheck, stopReasons, reviewReasons, pendingExclusions and missingRequired. Consult the private originals for individual findings. The historical view does not validate a live old checkout. For an owner-reviewed inventory with no dependencies, not_applicable indicates that no scan ran. Recheck expired applicability evidence. Fresh timestamps alone cannot establish acceptance.
 - For a database refresh, run OSV again with the new plan. If authorized, use reuse for compatible code evidence. linkedCode compares the supplied code results including their original completion time. Review historical scopeRecords privately and issue new decisions only for the new plan and result. For example, an audit completed Monday at noon with a 72-hour lifetime still expires Thursday at noon after a Tuesday refresh. Verify the owner independently.
+
+## Completed reports without a prior request
+
+Use a trusted local plan for the current comparison target, never a supplier's plan. Keep the original report and a separate reviewer-authored JSON file in private storage. Do not execute supplied content. A plan here identifies the present target only. No estimate, request, audit permission, provider installation or network access is needed for review.
+
+```text
+node <skill>/scripts/security-gate.mjs plan --target <project> --ai-surface codex --trigger release --output-root <private-directory> --save <local-plan>
+node <skill>/scripts/security-gate.mjs review-external --plan <local-plan> --report <original> --review <local-review>
+node <skill>/scripts/security-gate.mjs review-external --plan <local-plan> --report <original> --review <local-review> --accept-digest <preview.binding> --save <new-private-receipt>
+node <skill>/scripts/security-gate.mjs gate --plan <local-plan> --external-material <new-private-receipt> --osv-result <osv-result> --cloudflare-result <code-result>
+```
+
+Build the local review from existing evidence. Use references instead of copying sensitive details. Omit unknown fields. This partial example intentionally stays held.
+
+```json
+{
+  "completed": true,
+  "method": "static review",
+  "scope": "source inventory in appendix A",
+  "findings": [{"id":"R-7","relation":"new"}],
+  "unverified": ["distribution inventory"]
+}
+```
+
+- Verify reportDigest (lowercase SHA-256 of original bytes) against a trusted independent record. Document channel, configured owner, ownerConfirmation (dated reference covering this digest), auditor and independence with evidence references. Do not take the review or approval from the supplier. Missing provenance holds acceptance. A hash or seal cannot authenticate a person. Verify signatures or delivery records separately.
+- Record completedAt with seconds and timezone, toolVersion, method, scope, exclusions, scopeReview and commit. Set fullCoverage only after checking actual coverage. Use explicit “none” only when confirmed. Preserve validator results and parent record checks by reference in scopeReview. Check freshness from completion, never receipt time.
+- Populate files from the actual audited inventory, each with path and hash (SHA-256 of bytes). Never reconstruct it from today's checkout. Compare HEAD membership and local snapshot bytes in a reviewed clean checkout. Missing, changed, reduced and unknown paths require review. For extras, supply generated and distributed booleans with basis referencing build and package inventories. Only evidenced non-shipped generated extras avoid a blocker. Inspect modes, submodules and excluded paths separately. Keep unresolved differences in unverified.
+- Record findingReview and arrays unverified and findings, using empty arrays only after reconciliation. Keep original id, severity and needsValidation. Use relation new, continuing, improved, recheck or unknown. Link prior rows with previousReport (original digest), previousId and basis. For prior-only issues retain their original receipt until reconciled. Never infer closure from omission. Set resolved only with current verification evidence after remediation or confirmed dismissal. Deferral and risk acceptance do not count. Never inherit decisions.
+- Check preview details before accepting. A held review exits 2. A pending preview or accepted record exits 0 even with blockers. A mismatched binding fails. Keep inputs and receipts immutable and restricted to trusted reviewers. Recheck originals before relying on them. A changed target needs a fresh comparison and new receipt, preserving history.
+- Repeat --external-material for each applicable current receipt. The gate reads only explicit inputs. Check the private task references for omissions. Materials can add blockers only. A separate authorized provider workflow is still required. If the provider plan changes, review against that plan before combining results. Never transfer a receipt between plans.

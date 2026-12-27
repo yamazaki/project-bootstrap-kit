@@ -4,6 +4,12 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.25.0 完成済み外部報告書の受領
+
+development の利用中の各 surface について、通常の state scan と plan で security-gate 一式と SECURITY_ASSURANCE.md を確認する。固有変更を保持して apply し再 scan する。state がなければ同範囲を手動統合する。設定と profile の変更は不要。復旧は文書・skill・state・baseline を更新前に戻す。
+
+従来の事前計画型は変更不要。事後資料を扱う場合は references/commands.md に従い、既存の gate 呼出しにも該当する全件の --external-material を追加する。自動探索はしない。以前の却下記録・原本は保存し、受理を必須監査の代替にしない。
+
 ## v0.24.0 短いコード監査依頼の受付
 
 依頼側・実行側の development で各 surface の security-gate 一式と SECURITY_ASSURANCE.md を通常の state scan / plan で確認し、固有の案内を保持して apply、再 scan する。state なしの場合は同じ範囲を手動統合する。既存の方針 JSON、profile、明示的な単独利用や自動処理のコマンドは変更不要。
