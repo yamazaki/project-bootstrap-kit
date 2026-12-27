@@ -105,6 +105,135 @@ function runFixture(f, plan, request = preflight(plan)) {
 }
 const gateCli = path.join(kit, "boilerplate/skills/security-gate/scripts/security-gate.mjs");
 try {
+  await test("retroactive gate: verified evidence satisfies code only, all independent blockers survive", async f => {
+    const policy = "docs/SECURITY_ASSURANCE.json";
+    put(f.target, policy, { ...f.make().policy, requiredCoverageIds: ["boundary"] });
+    put(f.target, "package-lock.json", "{}\n");
+    fixtureGit(f.target, "init", "-q");
+    fixtureGit(f.target, "add", ".");
+    fixtureGit(f.target, "commit", "-qm", "baseline");
+    const local = (name, value) => put(f.outputRoot, name, value);
+    const proof = name => ({ path: name, sha256: digest(readFile(local(name, "synthetic " + name))) });
+    const original = proof("original");
+    const base = f.make({ estimate: null });
+    const inventory = snapshot(f.target, ["."]).entries;
+    const extras = Array.from({ length: 43 }, (_, i) => ({ path: "out/" + i, hash: digest(String(i)),
+      generated: true, distributed: false, basis: "package list" }));
+    const findings = [1, 2, 3].map(n => ({ id: "issue-" + n, relation: "new", severity: "critical",
+      resolved: true, needsValidation: false, disposition: "fixed", verification: "verified",
+      verificationEvidence: proof("check-" + n) }));
+    const refs = Object.fromEntries(["execution", "ledger", "inventory", "provenance", "formatCheck", "coverageCheck"]
+      .map(key => [key, proof(key)]));
+    const assurance = { ...refs, independent: true, authentic: true, profile: "standard", phasesCompleted: 6,
+      staticOnly: true, formatPassed: true, coveragePassed: true, validatorsPassed: 2, seconds: 858, agentInvocations: 21, additionalCostYen: 0,
+      coverage: [{ coverage_id: "boundary", status: "covered" }], gaps: [], findingIds: findings.map(row => row.id) };
+    const review = { reportDigest: original.sha256, owner: base.policy.owner, ownerConfirmation: "delivery",
+      auditor: "independent team", independence: "reviewed", channel: "owner archive", toolVersion: "fixture 1",
+      method: "static", scope: "all", exclusions: "none", scopeReview: "inventory", fullCoverage: true,
+      completedAt: new Date(Date.now() - 60000).toISOString(), completed: true, commit: base.sourceIdentity.commit,
+      files: [...inventory, ...extras], findingReview: "checked", unverified: [], findings };
+    const confirmation = proof("confirmation");
+    const prepare = (plan, changes = {}, quality = {}, override = {}) => {
+      const record = { ...review, ...changes };
+      const a = { ...assurance, ...quality };
+      for (const [key, rows] of [["ledger", a.coverage], ["inventory", record.files]]) {
+        refs[key] = a[key] = { path: key, sha256: digest(readFile(local(key, rows))) };
+      }
+      const index = { ...Object.fromEntries(Object.entries(refs).map(([key, ref]) => [key, ref.sha256])),
+        reportDigest: record.reportDigest, completedAt: record.completedAt, commit: record.commit, toolVersion: record.toolVersion,
+        profile: "standard", phasesCompleted: 6, staticOnly: true, seconds: 858, agentInvocations: 21,
+        additionalCostYen: 0, formatPassed: true, coveragePassed: true,
+        filesDigest: digest(record.files), coverageDigest: digest(a.coverage), findingsDigest: digest(a.findingIds) };
+      record.assurance = { ...a, validation: { path: "index", sha256: digest(readFile(local("index", index))) } };
+      local("review", record);
+      const report = path.join(f.outputRoot, "original");
+      const preview = reviewExternal(plan, report, record);
+      const item = reviewExternal(plan, report, record, preview.binding);
+      local("receipt", item);
+      local("decision", { decision: "accept_code_audit", owner: plan.policy.owner, reason: "checked scope and origin",
+        confirmation, decidedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 3600000).toISOString(),
+        report: "original", receipt: "receipt", review: "review", receiptDigest: item.integrity, ...override });
+      return item;
+    };
+    await installProvider(base, "osv", base.integrity, f.fetch);
+    const dir = fs.mkdtempSync(path.join(f.outputRoot, "osv-"));
+    put(dir, "osv.json", rawOsv(f.target));
+    put(dir, "osv-context.json", { planDigest: base.integrity, network: base.network, databaseAt: new Date().toISOString(),
+      exitCode: 0, inputs: base.inputs, toolVersion: f.osv.version, toolDigest: f.osv.assets[0].sha256 });
+    const osv = importOsv(base, dir, base.integrity);
+    const runs = { externalAudit: "decision", osv };
+    const check = () => evaluate(base, runs);
+    const cli = (...args) => spawnSync(process.execPath, [gateCli, "gate", "--plan", local("plan", base),
+      "--osv-result", local("osv", osv), "--external-audit", "decision", ...args], { encoding: "utf8" });
+    assert.equal(evaluate(base, { osv }).state, "BLOCKED");
+    prepare(base, { findings: findings.map(row => ({ ...row, needsValidation: true })) });
+    assert.equal(cli().status, 2);
+    assert.equal(check().externalAudit.unresolved, 3);
+    prepare(base, { completed: false });
+    assert.equal(check().assessment.progress.reported, "incomplete");
+    const receipt = prepare(base);
+    const generated = spawnSync(process.execPath, [gateCli, "external-index", "--plan", local("plan", base),
+      "--review", path.join(f.outputRoot, "review")], { encoding: "utf8" });
+    assert.equal(generated.status, 0, generated.stderr);
+    assert.deepEqual(JSON.parse(generated.stdout), json(path.join(f.outputRoot, "index")));
+    const ready = cli();
+    assert.equal(ready.status, 0, ready.stderr + ready.stdout);
+    assert.equal(JSON.parse(ready.stdout).state, "READY");
+    assert.equal(check().externalAudit.state, "satisfied");
+    assert.equal(check().cloudflareStatus, "not_submitted");
+    assert.equal(check().assessment.progress.overall, "READY");
+    assert(!check().actions.some(a => a.action === "obtain_valid_audit"));
+    assert.deepEqual(diagnose(base, base, runs).current.recheck, []);
+    assert.equal(includeExternal(evaluate(base, { osv }), base, [receipt]).state, "BLOCKED");
+    assert.equal(evaluate(base, { externalAudit: "decision" }).state, "BLOCKED");
+    assert.equal(evaluate(base, { ...runs, osv: seal({ ...osv, databaseAt: "2020-01-01T00:00:00Z" }) }).state, "BLOCKED");
+    assert.equal(evaluate(base, { ...runs, externalAudit: "absent" }).state, "BLOCKED");
+    prepare(base, {}, { coverage: [{ coverage_id: "boundary", status: "candidate", findingId: "issue-1" }] });
+    assert.equal(check().state, "READY");
+    assert.equal(evaluate(base, { ...runs, osv: evidenceResult(f, base, "osv", [{ severity: "high", id: "dependency" }]) }).state, "BLOCKED");
+    assert.equal(evaluate(base, { ...runs, cloudflare: evidenceResult(f, base, "cloudflare") }).state, "BLOCKED");
+    assert.equal(evaluate(base, runs, new Date(Date.now() + 7200000)).state, "BLOCKED");
+    assert.equal(evaluate(f.make({ estimate: null }), runs).state, "BLOCKED");
+    for (const [changes, quality, override] of [
+      [{ completed: false }], [{ independence: null }], [{ unverified: ["boundary"] }], [{ fullCoverage: false }],
+      [{ completedAt: "2020-01-01T00:00:00Z" }], [{ files: review.files.slice(1) }],
+      [{ files: [...inventory, { ...extras[0], distributed: true }] }], [{ findings: [] }],
+      [{ findings: findings.map(row => ({ ...row, verificationEvidence: null })) }],
+      [{}, { coverage: [{ coverage_id: "other", status: "covered" }] }], [{}, { gaps: ["not checked"] }],
+      [{}, { coverage: [{ coverage_id: "boundary", status: "candidate", findingId: "absent" }] }],
+      [{}, { formatPassed: false }], [{}, { validatorsPassed: 1 }], [{}, { independent: false }], [{}, { phasesCompleted: 5 }],
+      [{}, { seconds: 901 }], [{}, { agentInvocations: 33 }], [{}, { additionalCostYen: 1 }],
+      [{}, { execution: refs.ledger }], [{}, {}, { owner: "other" }], [{}, {}, { receiptDigest: digest("other") }],
+      [{}, {}, { decision: "accept_risk" }], [{}, {}, { confirmation: null }], [{}, {}, { review: "../other" }],
+    ]) {
+      prepare(base, changes, quality, override);
+      assert.equal(check().state, "BLOCKED", JSON.stringify([changes, quality, override]));
+    }
+    prepare(base);
+    for (const name of ["original", "review", "receipt", "ledger", "inventory", "index", "formatCheck", "check-1", "confirmation"]) {
+      const bytes = readFile(path.join(f.outputRoot, name));
+      local(name, "replaced");
+      assert.equal(check().state, "BLOCKED", name);
+      local(name, bytes);
+    }
+    assert.equal(check().state, "READY");
+    put(f.target, "src/api.js", "export const revised = true;\n");
+    fixtureGit(f.target, "commit", "-qam", "revision");
+    const next = f.make({ estimate: null });
+    const updated = { ...runs, osv: evidenceResult(f, next, "osv") };
+    prepare(next);
+    assert.equal(evaluate(next, updated).state, "BLOCKED");
+    const change = { path: "src/api.js", before: inventory.find(row => row.path === "src/api.js").hash,
+      after: digest(readFile(path.join(f.target, "src/api.js"))), covered: true };
+    const supplement = { commit: next.sourceIdentity.commit, sourceFingerprint: next.sourceFingerprint,
+      reportDigest: review.reportDigest, independent: true, reviewer: "independent reviewer", impact: "one fix",
+      verification: proof("follow-up"), regression: proof("regression"), noGaps: true,
+      completedAt: new Date().toISOString(), files: [change] };
+    prepare(next, {}, { supplement });
+    assert.equal(evaluate(next, updated).state, "READY");
+    prepare(next, {}, { supplement: { ...supplement, files: [] } });
+    assert.equal(evaluate(next, updated).state, "BLOCKED");
+  });
   await test("external material binds local review without a request or estimate", f => {
     for (const args of [["init", "-q"], ["add", "."], ["commit", "-qm", "fixture"]]) {
       assert.equal(spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",

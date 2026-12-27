@@ -2,18 +2,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { reviewExternal, includeExternal, acceptFindings, auditStats, createPlan, diagnose, preflight, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
+import { externalIndex, reviewExternal, includeExternal, acceptFindings, auditStats, createPlan, diagnose, preflight, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
 import { installProvider } from "./install.mjs";
 import { monitorAudit, readiness } from "./audit-run.mjs";
 import { checkCloudflare, importCloudflare, importOsv, noDependencies, runOsv } from "./providers.mjs";
 
 export async function main(argv) {
   if (!argv.length || ["help", "--help"].includes(argv[0])) {
-    console.log("Commands: review-external, plan, readiness, preflight, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
+    console.log("Commands: external-index, review-external, plan, readiness, preflight, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
     return;
   }
   const command = argv.shift(); const args = {}; const repeated = new Set(["scope", "input", "finding", "record", "external-material"]);
-  const evidenceKeys = ["cloudflare-receipt", "cloudflare-result", "osv-result", "decisions"];
+  const evidenceKeys = ["external-audit", "cloudflare-receipt", "cloudflare-result", "osv-result", "decisions"];
   const options = {
     "audit-stats": ["record"],
     readiness: ["plan", "request", "intent"],
@@ -28,6 +28,7 @@ export async function main(argv) {
     "no-dependencies": ["plan", "approve-plan", "reason"],
     "accept-findings": ["plan", "approve-plan", "provider", "result", "finding", "reason", "expires", "mitigation"],
     reuse: ["plan", "approve-plan", "previous-plan", "result"],
+    "external-index": ["plan", "review"],
     "review-external": ["plan", "report", "review", "accept-digest"],
     gate: ["plan", "external-material", ...evidenceKeys],
     diagnose: ["plan", "previous-plan", ...evidenceKeys, ...evidenceKeys.map(key => "previous-" + key)],
@@ -52,7 +53,10 @@ export async function main(argv) {
   } else {
     if (!args.plan) fail("Missing --plan.");
     const plan = json(path.resolve(args.plan)); const approval = args["approve-plan"];
-    if (command === "review-external") {
+    if (command === "external-index") {
+      if (!args.review) fail("Supply the local review.");
+      value = externalIndex(plan, json(path.resolve(args.review)));
+    } else if (command === "review-external") {
       if (!args.report || !args.review) fail("Supply the original report and a separate local review.");
       value = reviewExternal(plan, path.resolve(args.report), json(path.resolve(args.review)), args["accept-digest"]);
       if (value.material === "held") process.exitCode = 2;
@@ -83,7 +87,7 @@ export async function main(argv) {
         const read = key => args[prefix + key] ? json(path.resolve(args[prefix + key])) : undefined;
         const saved = read("osv-result");
         const osv = typeof saved?.directory === "string" && Object.keys(saved).length === 2 ? saved.result ?? saved : saved;
-        return { cloudflare: read("cloudflare-result"), osv, decisions: read("decisions"), receipt: read("cloudflare-receipt") };
+        return { externalAudit: args[prefix + "external-audit"], cloudflare: read("cloudflare-result"), osv, decisions: read("decisions"), receipt: read("cloudflare-receipt") };
       }
       const current = evidence("");
       value = command === "diagnose"
@@ -91,7 +95,7 @@ export async function main(argv) {
         : includeExternal(evaluate(plan, current, new Date(), current.decisions, current.receipt), plan,
           (args["external-material"] ?? []).map(file => json(path.resolve(file))));
     }
-    else fail("Commands: review-external, plan, readiness, preflight, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
+    else fail("Commands: external-index, review-external, plan, readiness, preflight, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
   }
   if (args.save) {
     const destination = path.resolve(args.save); const parent = fs.realpathSync(path.dirname(destination));

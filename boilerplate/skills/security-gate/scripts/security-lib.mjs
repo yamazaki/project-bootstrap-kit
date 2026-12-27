@@ -363,12 +363,14 @@ export function evaluate(plan, runs, now = new Date(), decisions = [], receipt) 
   validatePlan(plan, undefined, now);
   const report = assessEvidence(plan, runs, now, decisions, receipt);
   const code = ["accepted", "pending_validation"].includes(report.cloudflareStatus) ? runs.cloudflare : null;
-  const unresolved = code?.findings.filter(item => item.verdict === "needs_validation").length ?? null;
+  const external = report.externalAudit;
+  const satisfied = external?.state === "satisfied";
+  const unresolved = code?.findings.filter(item => item.verdict === "needs_validation").length ?? external?.unresolved ?? null;
   const reasons = new Set(Array.isArray(receipt?.reasons) ? receipt.reasons : []);
-  const reported = code || receipt?.execution === "reported_complete" ? "complete"
-    : ["complete", "incomplete", "interrupted"].includes(receipt?.reportedStatus) ? receipt.reportedStatus : "unknown";
+  const reported = external?.reported ?? (code || receipt?.execution === "reported_complete" ? "complete"
+    : ["complete", "incomplete", "interrupted"].includes(receipt?.reportedStatus) ? receipt.reportedStatus : "unknown");
   const progress = {
-    reported, intake: receipt ? "rejected" : code ? "accepted" : report.cloudflareStatus,
+    reported, intake: receipt ? "rejected" : code || external?.binding ? "accepted" : report.cloudflareStatus,
     overall: report.state,
   };
   const budgetIssues = ["budget_time", "budget_calls", "budget_cost", "measurement_unverified", "clock_mismatch",
@@ -386,7 +388,9 @@ export function evaluate(plan, runs, now = new Date(), decisions = [], receipt) 
   issue(["commit_mismatch", "files_mismatch", "contents_mismatch", "source_ref_mismatch", "target_mismatch",
     "scope_missing", "scope_extra", "scope_membership_mismatch"], "source_or_scope", "executor", "compare_target_and_scope");
   issue(["missing_estimate"], "missing_estimate", "coordinator", "prepare_estimated_plan");
-  if (!code) actions.push({ owner: "coordinator", action: receipt ? "inspect_rejection" : "obtain_valid_audit" });
+  if (external?.reasons.includes("owner_decision")) actions.push({ owner: "owner", action: "review_external_decision" });
+  if (external && !satisfied) actions.push({ owner: "developer", action: "review_external_audit" });
+  if (!code && !external) actions.push({ owner: "coordinator", action: receipt ? "inspect_rejection" : "obtain_valid_audit" });
   if (report.blocked.some(r => r.startsWith("osv:"))) actions.push({ owner: "developer", action: "resolve_dependency_check" });
   if (report.coverage?.missingRequired || code?.coverageGaps?.length) actions.push({ owner: "auditor", action: "complete_coverage" });
   if (unresolved) actions.push({ owner: "developer", action: "validate_findings" });
@@ -395,7 +399,7 @@ export function evaluate(plan, runs, now = new Date(), decisions = [], receipt) 
   if (report.blocked.some(r => r.startsWith("Release requires"))) actions.push({ owner: "auditor", action: "audit_full_target" });
   if (report.blocked.some(r => r.startsWith("cloudflare:") && code)) actions.push({ owner: "developer", action: "resolve_code_blockers" });
   return { ...report, actions, assessment: {
-    progress, handoffIssues, audit: report.cloudflareStatus, coverage: report.coverage, needsValidation: unresolved,
+    progress, handoffIssues, audit: external ? (satisfied ? "external_satisfied" : "external_blocked") : report.cloudflareStatus, coverage: report.coverage, needsValidation: unresolved,
     runtimeValidation: "unknown", evidence: reasonCounts(report.blocked),
     environment: { role: plan.auditRole ?? "combined", independentAgents: plan.capabilities?.independentAgents === true,
       skillRecognized: plan.capabilities?.skillRecognized === true, sandbox: plan.capabilities?.sandbox === true },
@@ -415,6 +419,11 @@ function validFindingDecision(plan, result, owner, expiresAt, now) {
 // Historical evidence uses its own plan and the same evaluation time.
 function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = false) {
   const blocked = [], review = [];
+  const externalAudit = runs.externalAudit !== undefined ? assessExternalAudit(plan, runs.externalAudit, now) : null;
+  if (externalAudit) {
+    if (runs.cloudflare !== undefined || receipt !== undefined) blocked.push("external: conflicting_code_evidence");
+    blocked.push(...externalAudit.reasons.map(reason => "external: " + reason));
+  }
   let coverage = null;
   let cloudflareStatus = "not_submitted";
   if (receipt !== undefined) {
@@ -430,6 +439,7 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
   if (plan.trigger === "release" && (plan.scopes.length !== 1 || plan.scopes[0] !== ".")) blocked.push("Release requires a full-target baseline; a scoped audit alone cannot pass this gate.");
   for (const id of Object.keys(ROLES)) {
     const result = runs[id];
+    if (id === "cloudflare" && externalAudit && !result && !receipt) continue;
     if (id === "cloudflare" && receipt) { blocked.push("cloudflare: " + cloudflareStatus); continue; }
     if (id === "cloudflare" && result) cloudflareStatus = "invalid_result";
     if (!result) { blocked.push(`${id}: not_run`); continue; }
@@ -472,7 +482,7 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
     if (result.coverageGaps?.length) blocked.push(`${id}: incomplete coverage`);
   }
   if (!plan.policy.owner?.trim()) review.push("Configure and review the project security owner.");
-  return { schemaVersion: 1, cloudflareStatus, coverage, state: blocked.length ? "BLOCKED" : review.length ? "REVIEW_REQUIRED" : "READY", blocked, review, planDigest: plan.integrity, note: "Evidence validation is not proof of the reviewer identity, absence of vulnerabilities, or approval to publish." };
+  return { schemaVersion: 1, ...(externalAudit ? { externalAudit } : {}), cloudflareStatus, coverage, state: blocked.length ? "BLOCKED" : review.length ? "REVIEW_REQUIRED" : "READY", blocked, review, planDigest: plan.integrity, note: "Evidence validation is not proof of the reviewer identity, absence of vulnerabilities, or approval to publish." };
 }
 export function acceptFindings(plan, provider, result, ids, reason, expiresAt, approval, mitigation) {
   requireApproval(plan, approval); checkSeal(result);
@@ -551,7 +561,8 @@ function reasonCounts(messages) {
   for (const message of messages) {
     const reason = message.replace(/^(?:cloudflare|osv): /u, "");
     let key = "findingOrOther";
-    if (reason === "not_run") key = "notRun";
+    if (message.startsWith("external:")) key = "externalAudit";
+    else if (reason === "not_run") key = "notRun";
     else if (reason === "stale evidence") key = "expiredEvidence";
     else if (["changed evidence", "unavailable evidence", "missing evidence"].includes(reason)) key = "originalEvidence";
     else if (["invalid result", "incomplete or mismatched result", "invalid_format", "plan_mismatch", "verification_failed"].includes(reason)) key = "invalidResult";
@@ -565,7 +576,7 @@ function reasonCounts(messages) {
 
 function evidenceSummary(plan, evidence, now) {
   const { cloudflare, osv, decisions = [], receipt } = evidence;
-  const report = assessEvidence(plan, { cloudflare, osv }, now, decisions, receipt, true);
+  const report = assessEvidence(plan, { cloudflare, osv, externalAudit: evidence.externalAudit }, now, decisions, receipt, true);
   const { baselineMaxAgeHours, dependencyMaxAgeHours } = plan.policy;
   function freshness(result, provider, field, hours) {
     if (!result) return "unknown";
@@ -577,14 +588,14 @@ function evidenceSummary(plan, evidence, now) {
     if (provider === "osv" && result.applicability === "not_applicable") return "not_applicable";
     return elapsedHours(result[field], now) > hours ? "expired" : "fresh";
   }
-  const code = freshness(cloudflare, "cloudflare", "completedAt", baselineMaxAgeHours);
+  const code = report.externalAudit?.state === "satisfied" ? "fresh" : freshness(cloudflare, "cloudflare", "completedAt", baselineMaxAgeHours);
   const scan = freshness(osv, "osv", "completedAt", dependencyMaxAgeHours);
   const database = freshness(osv, "osv", "databaseAt", dependencyMaxAgeHours);
   const recheck = ["cloudflare", "osv"].filter(id =>
     [...report.blocked, ...report.review].some(reason => reason.startsWith(id + ":")) ||
     (id === "cloudflare" ? code !== "fresh" : [scan, database].some(value => !["fresh", "not_applicable"].includes(value))));
   return {
-    code, scan, database, recheck, blocked: report.blocked.length, review: report.review.length,
+    ...(report.externalAudit ? { externalAudit: report.externalAudit.state } : {}), code, scan, database, recheck, blocked: report.blocked.length, review: report.review.length,
     stopReasons: reasonCounts(report.blocked), reviewReasons: reasonCounts(report.review),
     cloudflareStatus: report.cloudflareStatus,
     pendingExclusions: report.coverage?.pending ?? null, missingRequired: report.coverage?.missingRequired ?? null,
@@ -798,4 +809,135 @@ export function includeExternal(gate, plan, materials, now = new Date()) {
     }
   }
   return gate;
+}
+
+// Copy observed facts only. Never infer a successful check from file presence.
+export function externalIndex(plan, review) {
+  validatePlan(plan);
+  const a = review.assurance;
+  const index = { reportDigest: review.reportDigest, commit: review.commit, completedAt: review.completedAt,
+    toolVersion: review.toolVersion, filesDigest: digest(review.files), coverageDigest: digest(a.coverage),
+    findingsDigest: digest(a.findingIds) };
+  for (const key of ["profile", "phasesCompleted", "staticOnly", "seconds", "agentInvocations",
+    "additionalCostYen", "formatPassed", "coveragePassed"]) index[key] = a[key];
+  for (const key of ["execution", "ledger", "inventory", "provenance", "formatCheck", "coverageCheck"]) {
+    const ref = a[key];
+    const bytes = readFile(safePath(plan.outputRoot, ref.path));
+    if (!bytes.length || digest(bytes) !== ref.sha256) fail("Missing or changed external evidence: " + key);
+    index[key] = ref.sha256;
+  }
+  return index;
+}
+
+// Only the trusted receiver supplies this decision. A receipt alone never qualifies.
+// Rebuild it from the original bytes at intake time, then check expiry at gate time.
+function assessExternalAudit(plan, decisionFile, now) {
+  const issues = new Set();
+  const result = { state: "BLOCKED", reasons: [] };
+  const file = name => safePath(plan.outputRoot, name);
+  const proof = ref => {
+    try {
+      if (!sha256(ref?.sha256)) return false;
+      const bytes = readFile(file(ref.path));
+      return bytes.length > 0 && digest(bytes) === ref.sha256;
+    } catch { return false; }
+  };
+  try {
+    if (plan.auditRole || plan.requestDigest) issues.add("planned_role_conflict");
+    const decision = json(file(decisionFile));
+    const item = json(file(decision.receipt));
+    const review = json(file(decision.review));
+    checkSeal(item);
+    const received = new Date(item.reviewedAt);
+    if (item.material !== "accepted" || item.kind !== "external-material-v1" ||
+        item.planDigest !== plan.integrity || !Number.isFinite(received.getTime()) || received > now ||
+        item.integrity !== reviewExternal(plan, file(decision.report), review, item.binding, received).integrity) {
+      fail("External receipt could not be reproduced.");
+    }
+    result.binding = item.binding;
+    result.reported = item.reported;
+    result.unresolved = item.unresolved;
+    const expires = Date.parse(decision.expiresAt), approved = Date.parse(decision.decidedAt);
+    const deadline = Date.parse(item.completedAt) + plan.policy.baselineMaxAgeHours * 3600000;
+    if (decision.decision !== "accept_code_audit" || decision.receiptDigest !== item.integrity ||
+        decision.owner !== plan.policy.owner || !documented(decision.reason) || !proof(decision.confirmation) ||
+        ![decision.decidedAt, decision.expiresAt].every(t => typeof t === "string" && new Date(t).toISOString() === t) ||
+        !(received.getTime() <= approved && approved <= now.getTime() && now.getTime() < expires && expires <= deadline)) {
+      issues.add("owner_decision");
+    }
+    if (!(now.getTime() < deadline)) issues.add("freshness");
+    for (const reason of item.blockers) issues.add(reason);
+    const a = review.assurance ?? {};
+    if (item.reportDigest === digest("") || !documented(review.owner) || review.auditor.trim() === review.owner.trim()) issues.add("provenance");
+    if (proof(a.validation)) {
+      const record = json(file(a.validation.path));
+      // Receiver's normalized index binds separate source records without modifying them.
+      if (record.formatPassed !== true || record.coveragePassed !== true ||
+          digest(record) !== digest(externalIndex(plan, review)) ||
+          a.formatCheck.sha256 === a.coverageCheck.sha256) issues.add("validation_binding");
+      if (!proof(a.ledger) || digest(json(file(a.ledger.path))) !== record.coverageDigest ||
+          !proof(a.inventory) || digest(json(file(a.inventory.path))) !== record.filesDigest) issues.add("inventory_or_ledger");
+    }
+    if (a.independent !== true || a.authentic !== true || !proof(a.provenance)) issues.add("provenance");
+    if (!["standard", "deep"].includes(a.profile) || a.phasesCompleted !== 6 ||
+        a.staticOnly !== true || a.validatorsPassed !== 2 || !proof(a.validation) ||
+        !proof(a.execution) || a.execution.sha256 === a.validation.sha256) issues.add("execution");
+    if (!Number.isSafeInteger(a.seconds) || a.seconds < 1 ||
+        a.seconds > (plan.policy.codeAuditMaxSeconds ?? plan.policy.maxSeconds) ||
+        !Number.isSafeInteger(a.agentInvocations) || a.agentInvocations < 1 ||
+        a.agentInvocations > plan.policy.maxAgentInvocations ||
+        !nonnegative(a.additionalCostYen) || a.additionalCostYen > plan.policy.maxAdditionalCostYen) issues.add("usage");
+    const covered = new Set();
+    if (!Array.isArray(a.coverage) || !a.coverage.length ||
+        !Array.isArray(a.gaps) || a.gaps.length) issues.add("coverage");
+    for (const row of a.coverage ?? []) {
+      const linked = row.status === "candidate" && documented(row.findingId) &&
+        item.findings.some(f => f.id === row.findingId && f.resolved);
+      if (!documented(row.coverage_id) || (row.status !== "covered" && !linked) ||
+          covered.has(row.coverage_id)) issues.add("coverage");
+      covered.add(row.coverage_id);
+    }
+    result.units = covered.size;
+    if (plan.policy.requiredCoverageIds?.some(id => !covered.has(id))) issues.add("required_coverage");
+    if (!Array.isArray(a.findingIds) || digest([...a.findingIds].sort()) !== digest(item.findings.map(f => f.id).sort()) ||
+        !Array.isArray(review.findings) || review.findings.some(row => row.needsValidation !== false ||
+          !["fixed", "dismissed"].includes(row.disposition) || !proof(row.verificationEvidence))) issues.add("findings");
+    if (issues.has("commit") || issues.has("changedTracked")) {
+      if (verifiedSupplement(plan, review, item, proof, received)) {
+        // Only these two differences can be accounted for by a scoped follow-up.
+        issues.delete("commit");
+        issues.delete("changedTracked");
+        result.supplement = true;
+      } else issues.add("supplement_required");
+    }
+  } catch { issues.add("invalid_or_unavailable_evidence"); }
+  result.reasons = [...issues];
+  if (!issues.size) result.state = "satisfied";
+  return result;
+}
+
+// A later revision requires independent evidence for every changed tracked file.
+// Missing, added, unclassified or distribution-impacting files remain blockers.
+function verifiedSupplement(plan, review, item, proof, received) {
+  const delta = review.assurance?.supplement;
+  const names = item.differences.changedTracked;
+  if (!delta || !names.length || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(review.commit) ||
+      !plan.sourceIdentity?.commit || review.commit === plan.sourceIdentity.commit ||
+      delta.sourceFingerprint !== plan.sourceFingerprint || delta.commit !== plan.sourceIdentity.commit ||
+      delta.reportDigest !== item.reportDigest || delta.independent !== true || !documented(delta.reviewer) ||
+      !documented(delta.impact) || delta.reviewer.trim() === review.owner.trim() ||
+      !proof(delta.verification) || !proof(delta.regression) ||
+      delta.verification.sha256 === delta.regression.sha256 || delta.noGaps !== true ||
+      typeof delta.completedAt !== "string" || new Date(delta.completedAt).toISOString() !== delta.completedAt ||
+      !(Date.parse(review.completedAt) <= Date.parse(delta.completedAt) && Date.parse(delta.completedAt) <= received.getTime()) ||
+      !Array.isArray(delta.files) || delta.files.length !== names.length) return false;
+  const ancestor = spawnSync("git", ["merge-base", "--is-ancestor", review.commit, delta.commit], {
+    cwd: plan.target, timeout: 5000, env: { PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+  });
+  if (ancestor.status !== 0) return false;
+  const prior = new Map(review.files.map(entry => [entry.path, entry.hash]));
+  const current = new Map(snapshot(plan.target, plan.scopes).entries.map(entry => [entry.path, entry.hash]));
+  const pending = new Set(names);
+  return delta.files.every(row => pending.delete(row.path) && row.before === prior.get(row.path) &&
+    row.after === current.get(row.path) && row.covered === true) && !pending.size;
 }
