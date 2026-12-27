@@ -219,6 +219,9 @@ function inspectCloudflare(plan, dir, approval, runDigest, checkOnly) {
   if (!validScopes) reasons.push("invalid_scope");
   if (typeof metadata.target !== "string" || typeof metadata.source_ref !== "string") reasons.push("invalid_identity");
   const invalid = reasons.length > 0;
+  // Preserve what the auditor declared even if the receiver cannot verify its binding.
+  receipt.reportedStatus = ["complete", "incomplete", "interrupted"].includes(metadata.run_status)
+    ? metadata.run_status : "unknown";
   receipt.execution = metadata.run_status === "complete" ? "reported_complete" : "incomplete_or_unknown";
   if (metadata.run_status !== "complete") reasons.push("incomplete_run");
   if (!plan.auditRunVersion && metadata.audit_ticket_digest !== undefined) reasons.push("legacy_plan_for_new_run");

@@ -11,6 +11,24 @@ node <skill>/scripts/security-gate.mjs run-osv --plan <external-plan.json> --app
 node <skill>/scripts/security-gate.mjs gate --plan <external-plan.json> --osv-result <external-osv-result.json> --cloudflare-result <external-cloudflare-result.json>
 ```
 
+## Review routing
+
+For the same message 「コード監査お願いします」 use the current assignment before asking a question. These are examples of replies to the user.
+
+| Known context | Reply and stopping point |
+| --- | --- |
+| Explicit standalone or authorized automation | 「この担当内で完結します。対象と実行条件を確認します。」 Follow the existing workflow. |
+| Recipient unknown | 「結果はこの担当内で完結しますか。それとも別の開発担当が正式に受け取りますか？」 Ask once and wait. |
+| Another developer receives it, current request available | 「開発担当の依頼票と手元の対象を照合します。」 Check readiness and authorization before dispatch. |
+| Another developer receives it, no current request or only an old one | 「開発担当に今回の依頼票を用意してもらってください。届くまで開始しません。」 Wait. |
+| Developer receiving, auditor estimate missing | 「監査担当の見積もりを受け取ってから、今回の依頼票を作ります。」 Wait for the estimate. |
+| Estimate only or preflight only | 「見積もりだけを回答します。」 or 「事前確認の結果だけをお伝えします。」 Give the requested information and stop. |
+| Different source or request | 「依頼票と対象が一致しないため、開始していません。」 Show each applicable action and stop. |
+
+A prior preference can guide the conversation. Only a current assignment establishes this case. Never assume another session saw the same conversation. Do not ask users to transcribe internal identifiers.
+
+For example, a completed submission may produce 「担当側は完了と報告。開発側は未受領。総合判定は保留。依頼の不一致、対象差、見積もり不足を確認してください。」 Use gate assessment.progress.reported (a declaration), intake and overall. Report all handoffIssues alongside the existing actions, receipt reasons and gate blockers. Unknown is not success. A passing check-cloudflare is not receipt. Extending time or retrying cannot resolve these differences. Keep originals unchanged.
+
 ## Delegating a static audit
 
 | Actor | Input and action | Hand off |

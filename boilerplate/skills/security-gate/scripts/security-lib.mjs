@@ -364,10 +364,28 @@ export function evaluate(plan, runs, now = new Date(), decisions = [], receipt) 
   const report = assessEvidence(plan, runs, now, decisions, receipt);
   const code = ["accepted", "pending_validation"].includes(report.cloudflareStatus) ? runs.cloudflare : null;
   const unresolved = code?.findings.filter(item => item.verdict === "needs_validation").length ?? null;
+  const reasons = new Set(Array.isArray(receipt?.reasons) ? receipt.reasons : []);
+  const reported = code || receipt?.execution === "reported_complete" ? "complete"
+    : ["complete", "incomplete", "interrupted"].includes(receipt?.reportedStatus) ? receipt.reportedStatus : "unknown";
+  const progress = {
+    reported, intake: receipt ? "rejected" : code ? "accepted" : report.cloudflareStatus,
+    overall: report.state,
+  };
   const budgetIssues = ["budget_time", "budget_calls", "budget_cost", "measurement_unverified", "clock_mismatch",
     "duration_mismatch", "parent_cost_mismatch", "parent_attempt_mismatch", "missing_estimate"]
-    .filter(reason => receipt?.reasons?.includes(reason));
+    .filter(reason => reasons.has(reason));
   const actions = [];
+  const handoffIssues = [];
+  function issue(keys, category, owner, action) {
+    if (!keys.some(key => reasons.has(key))) return;
+    handoffIssues.push(category);
+    actions.push({ owner, action });
+  }
+  issue(["static_role_or_request_mismatch", "wrong_audit_role", "audit_plan_mismatch"],
+    "request_or_role", "receiver", "check_original_request_and_roles");
+  issue(["commit_mismatch", "files_mismatch", "contents_mismatch", "source_ref_mismatch", "target_mismatch",
+    "scope_missing", "scope_extra", "scope_membership_mismatch"], "source_or_scope", "executor", "compare_target_and_scope");
+  issue(["missing_estimate"], "missing_estimate", "coordinator", "prepare_estimated_plan");
   if (!code) actions.push({ owner: "coordinator", action: receipt ? "inspect_rejection" : "obtain_valid_audit" });
   if (report.blocked.some(r => r.startsWith("osv:"))) actions.push({ owner: "developer", action: "resolve_dependency_check" });
   if (report.coverage?.missingRequired || code?.coverageGaps?.length) actions.push({ owner: "auditor", action: "complete_coverage" });
@@ -377,7 +395,7 @@ export function evaluate(plan, runs, now = new Date(), decisions = [], receipt) 
   if (report.blocked.some(r => r.startsWith("Release requires"))) actions.push({ owner: "auditor", action: "audit_full_target" });
   if (report.blocked.some(r => r.startsWith("cloudflare:") && code)) actions.push({ owner: "developer", action: "resolve_code_blockers" });
   return { ...report, actions, assessment: {
-    audit: report.cloudflareStatus, coverage: report.coverage, needsValidation: unresolved,
+    progress, handoffIssues, audit: report.cloudflareStatus, coverage: report.coverage, needsValidation: unresolved,
     runtimeValidation: "unknown", evidence: reasonCounts(report.blocked),
     environment: { role: plan.auditRole ?? "combined", independentAgents: plan.capabilities?.independentAgents === true,
       skillRecognized: plan.capabilities?.skillRecognized === true, sandbox: plan.capabilities?.sandbox === true },

@@ -69,9 +69,11 @@ export function readiness(plan, request, external = false) {
       let valid = true;
       try { checkSeal(request); } catch { valid = false; }
       if (!valid || request.kind !== local.kind || request.auditRole !== "receive-static" || !hash(request.planDigest) ||
-          !request.sourceIdentity?.commit || !request.auditBudget?.estimate) need("receiver", "provide_valid_receiver_request");
-      else if (plan.auditRole === "execute-static" && request.integrity !== plan.requestDigest) need("executor", "use_original_request");
+          !request.sourceIdentity?.commit) need("receiver", "provide_valid_receiver_request");
       else {
+        // Independent blockers can coexist. Never infer a new binding from a matching checkout.
+        if (!request.auditBudget?.estimate) need("receiver", "provide_estimated_request");
+        if (plan.auditRole === "execute-static" && request.integrity !== plan.requestDigest) need("executor", "use_original_request");
         const sameFiles = request.sourceIdentity.files === local.sourceIdentity?.files;
         const sameContents = request.sourceIdentity.contents === local.sourceIdentity?.contents;
         const sameCommit = request.sourceIdentity.commit === local.sourceIdentity?.commit;

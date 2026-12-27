@@ -1,11 +1,23 @@
 ---
 name: security-gate
-description: Plan security checks at project start, sensitive changes, acceptance, public exposure, and release; prepare approved Cloudflare audits and OSV dependency scans, install missing standard tools with consent, and validate their evidence.
+description: Handle short code audit requests such as 「コード監査お願いします」 and determine who receives results. Plan security checks at project start, sensitive changes, acceptance, public exposure, and release; prepare approved Cloudflare audits and OSV dependency scans, install missing standard tools with consent, and validate their evidence.
 ---
 
 # security-gate
 
 Read `docs/SECURITY_ASSURANCE.md` and the project policy in `docs/SECURITY_ASSURANCE.json`. This skill manages readiness and evidence; Cloudflare performs code audits and OSV scans dependencies. Neither substitutes for the other. It does not approve publication.
+
+## Before planning a code audit
+
+Treat “コード監査お願いします” as a request for a code audit. Resolve the purpose, who receives the result and permission separately. The CLI does not interpret natural language.
+
+1. For an estimate or preflight only, answer within the requested read-only scope and stop. Do not install, dispatch, send data or import. Preserve explicit standalone and automated workflows within their authorization.
+2. Use only authorized context for this case. Follow the current explicit assignment or a verified current request from the intended receiver. Do not ask again when clear. A different session on the same device or checkout can be the receiver. Never infer a recipient from shared paths, capabilities, an old ticket or another case. Resolve conflicting instructions before acting.
+3. If still unknown, ask once in the user's language: 「結果はこの担当内で完結しますか。それとも別の開発担当が正式に受け取りますか？」 Wait for the answer. Do not ask for flags, choose standalone by default or interpret silence as permission.
+4. For standalone work, continue below. For separate receipt, use the [handoff examples](references/commands.md#review-routing). A developer who cannot run the audit may still prepare the request, verify authorized results and evaluate the gate. Never infer permission to delegate or share data from missing capabilities.
+5. An external executor without a current request reports only the receiver's next step and waits. With a request, use external readiness. Stop on mismatch. Do not self-issue a substitute or rebind a finished report. Insufficient permission remains a stop even when routing is known.
+
+Report the auditor's declared status, formal receipt and overall decision separately. List all known blockers together. Keep raw evidence private.
 
 ## Workflow
 

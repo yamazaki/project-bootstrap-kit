@@ -331,6 +331,53 @@ try {
       assert.equal(evaluate(next, fresh, new Date(), [decision]).state, "REVIEW_REQUIRED");
     }
   });
+  await test("a completed standalone submission can fail intake for three independent reasons", async f => {
+    const standalone = await setupRun(f);
+    const { root, run } = runFixture(f, standalone);
+    const originals = () => fs.readdirSync(root).sort().map(file => digest(readFile(path.join(root, file))));
+    const before = originals();
+    assert(checkCloudflare(standalone, root, standalone.integrity, run.integrity).checked);
+    put(f.target, "generated.txt", "extra");
+    const receiver = f.make({ auditRole: "receive-static", estimate: null, capabilities: {} });
+    const files = fs.readdirSync(f.outputRoot);
+    assert.throws(() => importCloudflare(receiver, root, receiver.integrity, run.integrity), /plan_mismatch/u);
+    const receipt = json(path.join(f.outputRoot, fs.readdirSync(f.outputRoot).find(file => !files.includes(file))));
+    const report = evaluate(receiver, {}, new Date(), [], receipt);
+    assert.deepEqual(report.assessment.progress, { reported: "complete", intake: "rejected", overall: "BLOCKED" });
+    assert.deepEqual(report.assessment.handoffIssues, ["request_or_role", "source_or_scope", "missing_estimate"]);
+    assert.equal(receipt.execution, "incomplete_or_unknown");
+    assert.deepEqual(originals(), before);
+  });
+  await test("intake diagnostics retain individual issues and never infer completion from rejection", f => {
+    const plan = f.make();
+    const inspect = fields => evaluate(plan, {}, new Date(), [], seal({ kind: "cloudflare-rejection",
+      status: "plan_mismatch", planDigest: plan.integrity, ...fields })).assessment;
+    for (const [reason, issue] of [["static_role_or_request_mismatch", "request_or_role"],
+      ["contents_mismatch", "source_or_scope"], ["missing_estimate", "missing_estimate"]]) {
+      assert.deepEqual(inspect({ reasons: [reason] }).handoffIssues, [issue]);
+    }
+    for (const status of ["interrupted", "incomplete", "complete"]) {
+      assert.deepEqual(inspect({ reportedStatus: status }).progress, { reported: status, intake: "rejected", overall: "BLOCKED" });
+    }
+    assert.equal(inspect({ execution: "incomplete_or_unknown" }).progress.reported, "unknown");
+    assert.equal(inspect({ execution: "reported_complete" }).progress.reported, "complete");
+    assert.equal(evaluate(plan, {}).assessment.progress.intake, "not_submitted");
+  });
+  await test("same checkout does not establish who receives a review", async f => {
+    const initial = await setupRun(f);
+    const request = preflight(f.make({ estimate: initial.auditBudget.estimate, auditRole: "receive-static", capabilities: {} }));
+    const exec = f.make({ request, estimate: null });
+    assert(readiness(exec, request, true).externalReady);
+    assert(!readiness(initial, request, true).externalReady);
+    assert(!readiness(exec, preflight(initial), true).externalReady);
+    assert(!readiness(exec, undefined, true).externalReady);
+    const unrelated = seal({ ...request, auditBudget: { ...request.auditBudget, estimate: null },
+      sourceIdentity: { ...request.sourceIdentity, contents: digest("other") } });
+    const blocked = readiness(exec, unrelated, true);
+    assert(!blocked.externalReady);
+    assert.deepEqual(blocked.issues.map(i => i.action), ["provide_estimated_request", "use_original_request",
+      "compare_local_snapshots_including_untracked"]);
+  });
   await test("receiver without execution capabilities imports only its own static request", async f => {
     const estimate = (await setupRun(f)).auditBudget.estimate;
     const receiver = () => f.make({ estimate, auditRole: "receive-static", capabilities: {} });
@@ -364,6 +411,8 @@ try {
     const cloudflare = receive(plan);
     const gate = evaluate(plan, { cloudflare, osv: evidenceResult(f, plan, "osv") });
     assert.equal(gate.state, "READY");
+    assert.deepEqual(gate.assessment.progress, { reported: "complete", intake: "accepted", overall: "READY" });
+    assert.deepEqual(evaluate(plan, { cloudflare }).assessment.progress, { reported: "complete", intake: "accepted", overall: "BLOCKED" });
     assert.equal(gate.assessment.needsValidation, 0);
     assert.equal(gate.assessment.runtimeValidation, "unknown");
     assert.equal(diagnose(plan, exec).changes.auditRole, true);
@@ -990,6 +1039,21 @@ exit ${exitCode}
     assert.equal(fs.readFileSync(path.join(f.target, `.claude/skills/security-gate/${reference}`), "utf8"), custom);
     assert.deepEqual(fs.readFileSync(path.join(f.target, `.agents/skills/security-gate/${reference}`)), fs.readFileSync(path.join(kit, `boilerplate/skills/security-gate/${reference}`)));
   });
+  await test("the review routing guide covers short requests and asks only in the unknown case", () => {
+    const directory = path.join(kit, "boilerplate/skills/security-gate");
+    const skill = fs.readFileSync(path.join(directory, "SKILL.md"), "utf8");
+    const guide = fs.readFileSync(path.join(directory, "references/commands.md"), "utf8");
+    const question = "結果はこの担当内で完結しますか。それとも別の開発担当が正式に受け取りますか？";
+    assert(skill.includes("コード監査お願いします") && skill.includes(question));
+    const rows = guide.split("## Review routing")[1].split("## Delegating")[0].split("\n");
+    for (const [context, expected] of [["Explicit standalone", 0], ["Recipient unknown", 1],
+      ["Another developer receives it, current", 0], ["Another developer receives it, no current", 0],
+      ["Developer receiving", 0], ["Estimate only", 0], ["Different source", 0]]) {
+      const row = rows.find(line => line.startsWith("| " + context));
+      assert(row, context);
+      assert.equal(row.split(question).length - 1, expected);
+    }
+  });
   await test("fresh distribution includes common gate and optional profiles on all surfaces", (f) => {
     for (const surface of ["codex", "claude", "both", "rovo"]) {
       const target = path.join(temp, `fresh-${surface}`);
@@ -1001,7 +1065,7 @@ exit ${exitCode}
       const roots = surface === "both" ? [".agents", ".claude"] : [surface === "claude" ? ".claude" : ".agents"];
       for (const root of roots) {
         assert(fs.existsSync(path.join(target, root, "skills/cloudflare-audit-adapter/provider-lock.json")));
-        for (const file of ["SKILL.md", "references/execution-environments.md"]) {
+        for (const file of ["SKILL.md", "references/execution-environments.md", "references/commands.md"]) {
           assert.deepEqual(fs.readFileSync(path.join(target, root, "skills/security-gate", file)), fs.readFileSync(path.join(kit, "boilerplate/skills/security-gate", file)));
         }
       }
