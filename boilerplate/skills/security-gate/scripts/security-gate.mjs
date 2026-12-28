@@ -2,14 +2,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { externalIndex, reviewExternal, includeExternal, acceptFindings, auditStats, createPlan, diagnose, preflight, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
+import { inspectExternal, externalIndex, reviewExternal, includeExternal, acceptFindings, auditStats, createPlan, diagnose, preflight, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
 import { installProvider } from "./install.mjs";
 import { monitorAudit, readiness } from "./audit-run.mjs";
 import { checkCloudflare, importCloudflare, importOsv, noDependencies, runOsv } from "./providers.mjs";
 
 export async function main(argv) {
   if (!argv.length || ["help", "--help"].includes(argv[0])) {
-    console.log("Commands: external-index, review-external, plan, readiness, preflight, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
+    console.log("Commands: inspect-external, external-index, review-external, plan, readiness, preflight, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
     return;
   }
   const command = argv.shift(); const args = {}; const repeated = new Set(["scope", "input", "finding", "record", "external-material"]);
@@ -30,11 +30,12 @@ export async function main(argv) {
     reuse: ["plan", "approve-plan", "previous-plan", "result"],
     "external-index": ["plan", "review"],
     "review-external": ["plan", "report", "review", "accept-digest"],
+    "inspect-external": ["plan", "candidate", "external-material", "osv-result", "decisions"],
     gate: ["plan", "external-material", ...evidenceKeys],
     diagnose: ["plan", "previous-plan", ...evidenceKeys, ...evidenceKeys.map(key => "previous-" + key)],
   };
   if (!options[command]) fail("Unknown security command; use --help.");
-  const allowed = new Set(["readiness", "diagnose", "audit-stats", "start-audit", "check-cloudflare"].includes(command) ? options[command] : [...options[command], "save"]);
+  const allowed = new Set(["inspect-external", "readiness", "diagnose", "audit-stats", "start-audit", "check-cloudflare"].includes(command) ? options[command] : [...options[command], "save"]);
   for (let i = 0; i < argv.length; i += 2) {
     const key = argv[i]?.replace(/^--/u, "");
     if (!argv[i]?.startsWith("--") || !allowed.has(key) || argv[i + 1] === undefined || argv[i + 1].startsWith("--") || (args[key] !== undefined && !repeated.has(key))) fail("Unknown, duplicate, or missing option.");
@@ -82,7 +83,7 @@ export async function main(argv) {
     else if (command === "no-dependencies") value = noDependencies(plan, args.reason, approval);
     else if (command === "accept-findings") value = acceptFindings(plan, args.provider, json(path.resolve(args.result)), args.finding, args.reason, args.expires, approval, args.mitigation);
     else if (command === "reuse") value = reuseResult(plan, json(path.resolve(args["previous-plan"])), json(path.resolve(args.result)), approval);
-    else if (command === "gate" || command === "diagnose") {
+    else if (command === "gate" || command === "diagnose" || command === "inspect-external") {
       function evidence(prefix) {
         const read = key => args[prefix + key] ? json(path.resolve(args[prefix + key])) : undefined;
         const saved = read("osv-result");
@@ -90,12 +91,15 @@ export async function main(argv) {
         return { externalAudit: args[prefix + "external-audit"], cloudflare: read("cloudflare-result"), osv, decisions: read("decisions"), receipt: read("cloudflare-receipt") };
       }
       const current = evidence("");
-      value = command === "diagnose"
+      if (command === "inspect-external" && !args.candidate) fail("Supply --candidate.");
+      value = command === "inspect-external"
+        ? inspectExternal(plan, args.candidate, current, (args["external-material"] ?? []).map(file => json(path.resolve(file))))
+        : command === "diagnose"
         ? diagnose(plan, json(path.resolve(args["previous-plan"] ?? "")), current, evidence("previous-"))
         : includeExternal(evaluate(plan, current, new Date(), current.decisions, current.receipt), plan,
           (args["external-material"] ?? []).map(file => json(path.resolve(file))));
     }
-    else fail("Commands: external-index, review-external, plan, readiness, preflight, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
+    else fail("Commands: inspect-external, external-index, review-external, plan, readiness, preflight, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
   }
   if (args.save) {
     const destination = path.resolve(args.save); const parent = fs.realpathSync(path.dirname(destination));

@@ -41,3 +41,5 @@ Report the auditor's declared status, formal receipt and overall decision separa
 During ordinary work do not suggest installing Mantis. You may explain that an additional investigation could help, but propose Mantis installation/execution only after an explicit user instruction selecting it. Its absence is not a standard setup error and declining it does not resolve the original risk.
 
 Instructions cannot schedule checks or enforce arbitrary deploy commands. CI protection is a separate integration. Report unavailable capabilities truthfully; do not replace missing independent validation with self-review. Keep raw findings, snippets, credentials and private paths out of public commits and feedback exports.
+
+Before seeking a decision, [inspect external evidence](references/commands.md#inspect-before-asking-the-owner) with inspect-external. Report missing measurements separately from overruns. Keep runtimeOnly advisory and retain all unresolved findings and separate authorization requirements.

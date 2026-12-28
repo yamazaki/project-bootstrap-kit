@@ -294,3 +294,23 @@ node <skill>/scripts/security-gate.mjs gate --plan <local-plan> --external-audit
 For fixes in a descendant commit, include assurance.supplement before intake. Record the current commit and sourceFingerprint, original reportDigest, independent reviewer (reviewer and independent), impact, noGaps, completedAt (UTC with milliseconds between original completion and intake), separate verification and regression evidence references, and files with path, before and after SHA-256 and covered true for every changed tracked file. Require independent review of all affected boundaries. Missing, unknown or newly unreviewed assets remain blocked. This never refreshes the original completion date.
 
 The receipt can still list the original differences. Gate reports externalAudit.supplement when the follow-up accounts for them. externalAudit.state satisfied meets only the code requirement. Inspect overall state, remaining blockers and owner review separately. A missing or invalid decision file, changed evidence, unmet conditions or expired approval blocks the gate. A stale plan requires a fresh comparison.
+
+### Inspect before asking the owner
+
+After step 5, put a private candidate.json under the plan output root. It needs only the three relative paths below. Keep the original and receipt unchanged. If a real decision exists, supply the full decision instead so its binding and expiry are checked. Never remove an expired decision to claim readiness.
+
+```json
+{"report":"original.md","review":"review.json","receipt":"receipt.json"}
+```
+
+```text
+node <skill>/scripts/security-gate.mjs inspect-external --plan <local-plan> --candidate candidate.json --osv-result <osv-result>
+```
+
+Include every other applicable receipt with repeated --external-material and current dependency decisions with --decisions. The command reads local records only. Exit 0 means the diagnostic ran. It cannot save, qualify evidence or grant permission. The nested gate shows the baseline without submitting the candidate. Its cloudflare: not_run can coexist with candidate.material accepted. The blockers list includes baseline blocks, reviews and candidate reasons. Check candidate.actions, missingEvidence, unresolvedIds and duration. Regular gate also shows externalMaterials with each supplemental receipt's binding, acceptance, unresolved IDs and reasons.
+
+Ask the auditor for the original execution log showing elapsed seconds for this exact full run, calls and cost. The receiver must match its scope and identity and verify the measurements against the index. A separate contemporaneous parent timer record with the measured duration is usable even without a start timestamp in the report. Completion and call count alone, estimates, file dates, chat timestamps and reconstructed numbers cannot establish elapsed time. Without an existing measurement this audit cannot qualify. For a 900 second limit, absent or null is missing, zero or a string is invalid, 900 is within_limit and 901 is exceeded. A number within the limit alone proves no measurement. Usage also checks calls and cost.
+
+For isolated observations, the receiver may add runtime to the candidate only. Use receiptDigest equal to receipt.integrity and an items array. Each item needs the exact unresolved id, isolatedRequired and impactKnown both true, documented impact and basis, and evidence with path and sha256 supporting that assessment. Verify the content manually. The original review must already identify the item as unresolved (resolved false, needsValidation true, no disposition), with known relation. Keep unrelated gaps in unverified. Never rewrite old records to make the mapping fit.
+
+runtimeOnly compares this exact set with all findings and outstanding blockers. Only the planned route's missing submission, the pending owner choice and the mapped findings (including their candidate coverage rows) are set aside for this diagnostic. Missing OSV, unknown impact, extra issues, unverified exclusions, expired decisions or evidence problems prevent it. Check all supplied materials and confirm none are omitted. Even when true, the owner separately decides timing, scope, isolation, cost, teardown and authorization. Resolve and recheck findings before qualification.

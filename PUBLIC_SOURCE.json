@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "kitVersion": "0.26.0",
+  "kitVersion": "0.27.0",
   "exportContractVersion": 1,
   "manifestDigest": "sha256:eee55c432f880345825f11d28e6146f7dc97ba9388f920775d3d0f0e4154c2f9",
   "exporterVersion": "0.1.0",
   "treeDigestScope": "path-mode-content-sha256-v1-excluding-public-source",
-  "publicTreeDigest": "sha256:42dd851e83fa3446f6d8d5d639aca71b1708e8f2a219b28a736ba82334b0252d"
+  "publicTreeDigest": "sha256:3c7df5d78967c0fd7ca2ee0626dd130f7c17c52fafe422890a205d56e36dd63e"
 }

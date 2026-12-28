@@ -802,6 +802,9 @@ export function includeExternal(gate, plan, materials, now = new Date()) {
     if (item.material !== "accepted" || item.integrityCheck !== "matched") issues.add("material_not_accepted");
     if (item.findings.some(row => row.resolved !== true)) issues.add("unresolved_finding");
     if (elapsedHours(item.completedAt, now) > plan.policy.baselineMaxAgeHours) issues.add("freshness");
+    (gate.externalMaterials ??= []).push({ binding: item.binding, material: item.material,
+      integrityCheck: item.integrityCheck, unresolvedIds: item.findings.filter(row => !row.resolved).map(row => row.id),
+      reasons: [...issues] });
     if (issues.size) {
       gate.blocked.push(...[...issues].map(reason => "external: " + reason));
       gate.actions.push({ owner: "developer", action: "review_external_material", binding: item.binding });
@@ -831,7 +834,20 @@ export function externalIndex(plan, review) {
 
 // Only the trusted receiver supplies this decision. A receipt alone never qualifies.
 // Rebuild it from the original bytes at intake time, then check expiry at gate time.
-function assessExternalAudit(plan, decisionFile, now) {
+export function inspectExternal(plan, candidate, runs, materials, now = new Date()) {
+  // Keep the actual gate independent of the hypothetical choice of code evidence.
+  const gate = includeExternal(evaluate(plan, runs, now, runs.decisions, runs.receipt), plan, materials, now);
+  const audit = assessExternalAudit(plan, candidate, now, true);
+  const other = gate.blocked.filter(reason => reason !== "cloudflare: not_run");
+  if (runs.cloudflare !== undefined || runs.receipt !== undefined || runs.externalAudit !== undefined)
+    other.push("conflicting_code_evidence");
+  const runtimeOnly = audit.runtimeMatched === true && !other.length && !gate.review.length &&
+    audit.reasons.every(reason => ["unresolved_finding", "findings", "pending_validation_coverage"].includes(reason));
+  return { gate, candidate: audit, runtimeOnly,
+    blockers: [...gate.blocked, ...gate.review, ...audit.reasons.map(reason => "candidate: " + reason)], externalTest: "not_granted", release: "not_granted" };
+}
+
+function assessExternalAudit(plan, decisionFile, now, inspect = false) {
   const issues = new Set();
   const result = { state: "BLOCKED", reasons: [] };
   const file = name => safePath(plan.outputRoot, name);
@@ -859,49 +875,88 @@ function assessExternalAudit(plan, decisionFile, now) {
     result.unresolved = item.unresolved;
     const expires = Date.parse(decision.expiresAt), approved = Date.parse(decision.decidedAt);
     const deadline = Date.parse(item.completedAt) + plan.policy.baselineMaxAgeHours * 3600000;
-    if (decision.decision !== "accept_code_audit" || decision.receiptDigest !== item.integrity ||
+    const pending = inspect && Object.keys(decision).every(k => ["report", "receipt", "review", "runtime"].includes(k));
+    if (inspect) result.ownerDecision = pending ? "pending" : "submitted";
+    if (!pending && (decision.decision !== "accept_code_audit" || decision.receiptDigest !== item.integrity ||
         decision.owner !== plan.policy.owner || !documented(decision.reason) || !proof(decision.confirmation) ||
-        ![decision.decidedAt, decision.expiresAt].every(t => typeof t === "string" && new Date(t).toISOString() === t) ||
-        !(received.getTime() <= approved && approved <= now.getTime() && now.getTime() < expires && expires <= deadline)) {
+        ![decision.decidedAt, decision.expiresAt].every(t => typeof t === "string" && Number.isFinite(Date.parse(t)) && new Date(t).toISOString() === t) ||
+        !(received.getTime() <= approved && approved <= now.getTime() && now.getTime() < expires && expires <= deadline))) {
       issues.add("owner_decision");
     }
     if (!(now.getTime() < deadline)) issues.add("freshness");
     for (const reason of item.blockers) issues.add(reason);
     const a = review.assurance ?? {};
     if (item.reportDigest === digest("") || !documented(review.owner) || review.auditor.trim() === review.owner.trim()) issues.add("provenance");
+    const limit = plan.policy.codeAuditMaxSeconds ?? plan.policy.maxSeconds;
+    const secondsStatus = a.seconds == null ? "missing" : !Number.isSafeInteger(a.seconds) || a.seconds < 1
+      ? "invalid" : a.seconds > limit ? "exceeded" : "within_limit";
+    result.duration = { secondsStatus, limit, seconds: Number.isSafeInteger(a.seconds) ? a.seconds : null };
+    if (secondsStatus === "missing") result.duration.requirement = "cannot_qualify_without_original_measurement";
+    if (secondsStatus !== "within_limit") issues.add("usage");
+    if (inspect) {
+      result.material = item.material;
+      result.integrityCheck = item.integrityCheck;
+      result.unresolvedIds = item.findings.filter(row => !row.resolved).map(row => row.id);
+      result.missingEvidence = ["execution", "ledger", "inventory", "provenance", "formatCheck", "coverageCheck", "validation"]
+        .filter(key => !proof(a[key]));
+      if (result.missingEvidence.length) issues.add("missing_evidence");
+      if (a.supplement !== undefined && !issues.has("commit") && !issues.has("changedTracked")) issues.add("unexpected_supplement");
+    }
     if (proof(a.validation)) {
-      const record = json(file(a.validation.path));
-      // Receiver's normalized index binds separate source records without modifying them.
-      if (record.formatPassed !== true || record.coveragePassed !== true ||
-          digest(record) !== digest(externalIndex(plan, review)) ||
-          a.formatCheck.sha256 === a.coverageCheck.sha256) issues.add("validation_binding");
-      if (!proof(a.ledger) || digest(json(file(a.ledger.path))) !== record.coverageDigest ||
-          !proof(a.inventory) || digest(json(file(a.inventory.path))) !== record.filesDigest) issues.add("inventory_or_ledger");
+      try {
+        const record = json(file(a.validation.path));
+        // Receiver's normalized index binds separate source records without modifying them.
+        if (record.formatPassed !== true || record.coveragePassed !== true ||
+            digest(record) !== digest(externalIndex(plan, review)) ||
+            a.formatCheck.sha256 === a.coverageCheck.sha256) issues.add("validation_binding");
+        if (!proof(a.ledger) || digest(json(file(a.ledger.path))) !== record.coverageDigest ||
+            !proof(a.inventory) || digest(json(file(a.inventory.path))) !== record.filesDigest) issues.add("inventory_or_ledger");
+      } catch { issues.add("invalid_or_unavailable_evidence"); }
     }
     if (a.independent !== true || a.authentic !== true || !proof(a.provenance)) issues.add("provenance");
     if (!["standard", "deep"].includes(a.profile) || a.phasesCompleted !== 6 ||
         a.staticOnly !== true || a.validatorsPassed !== 2 || !proof(a.validation) ||
         !proof(a.execution) || a.execution.sha256 === a.validation.sha256) issues.add("execution");
-    if (!Number.isSafeInteger(a.seconds) || a.seconds < 1 ||
-        a.seconds > (plan.policy.codeAuditMaxSeconds ?? plan.policy.maxSeconds) ||
-        !Number.isSafeInteger(a.agentInvocations) || a.agentInvocations < 1 ||
+    if (!Number.isSafeInteger(a.agentInvocations) || a.agentInvocations < 1 ||
         a.agentInvocations > plan.policy.maxAgentInvocations ||
         !nonnegative(a.additionalCostYen) || a.additionalCostYen > plan.policy.maxAdditionalCostYen) issues.add("usage");
     const covered = new Set();
     if (!Array.isArray(a.coverage) || !a.coverage.length ||
         !Array.isArray(a.gaps) || a.gaps.length) issues.add("coverage");
+    const pendingCoverage = new Set();
     for (const row of a.coverage ?? []) {
+      const pending = inspect && row.status === "candidate" && result.unresolvedIds.includes(row.findingId);
+      if (pending) pendingCoverage.add(row.findingId);
       const linked = row.status === "candidate" && documented(row.findingId) &&
         item.findings.some(f => f.id === row.findingId && f.resolved);
-      if (!documented(row.coverage_id) || (row.status !== "covered" && !linked) ||
+      if (!documented(row.coverage_id) || (row.status !== "covered" && !linked && !pending) ||
           covered.has(row.coverage_id)) issues.add("coverage");
       covered.add(row.coverage_id);
+    }
+    if (pendingCoverage.size) {
+      result.pendingCoverageFindingIds = [...pendingCoverage];
+      issues.add("pending_validation_coverage");
     }
     result.units = covered.size;
     if (plan.policy.requiredCoverageIds?.some(id => !covered.has(id))) issues.add("required_coverage");
     if (!Array.isArray(a.findingIds) || digest([...a.findingIds].sort()) !== digest(item.findings.map(f => f.id).sort()) ||
         !Array.isArray(review.findings) || review.findings.some(row => row.needsValidation !== false ||
           !["fixed", "dismissed"].includes(row.disposition) || !proof(row.verificationEvidence))) issues.add("findings");
+    if (inspect && (item.unresolved || decision.runtime !== undefined)) {
+      const runtime = decision.runtime;
+      const waiting = new Set(result.unresolvedIds);
+      // Every unresolved item needs an explicit, receipt-bound runtime justification.
+      result.runtimeMatched = waiting.size > 0 && runtime?.receiptDigest === item.integrity &&
+        Array.isArray(runtime.items) && runtime.items.length === waiting.size &&
+        runtime.items.every(row => waiting.delete(row.id) && row.isolatedRequired === true &&
+          row.impactKnown === true && documented(row.impact) && documented(row.basis) && proof(row.evidence)) &&
+        review.findings.every((row, i) => item.findings[i].resolved
+          ? row.needsValidation === false && ["fixed", "dismissed"].includes(row.disposition) && proof(row.verificationEvidence)
+          : row.needsValidation === true && row.resolved === false && !row.disposition &&
+            ["new", "continuing", "improved"].includes(item.findings[i].relation)) &&
+        Array.isArray(a.findingIds) && digest([...a.findingIds].sort()) === digest(item.findings.map(f => f.id).sort());
+      if (!result.runtimeMatched) issues.add("runtime_mapping");
+    }
     if (issues.has("commit") || issues.has("changedTracked")) {
       if (verifiedSupplement(plan, review, item, proof, received)) {
         // Only these two differences can be accounted for by a scoped follow-up.
@@ -912,7 +967,14 @@ function assessExternalAudit(plan, decisionFile, now) {
     }
   } catch { issues.add("invalid_or_unavailable_evidence"); }
   result.reasons = [...issues];
-  if (!issues.size) result.state = "satisfied";
+  if (inspect) {
+    result.state = "diagnostic";
+    result.actions = result.reasons.map(reason => {
+      if (reason === "usage") return { owner: "auditor", action: "locate_original_duration_calls_and_cost", reason };
+      if (reason === "owner_decision") return { owner: "owner", action: "check_current_confirmation_and_expiry", reason };
+      return { owner: "receiver", action: "check_original_and_review", reason };
+    });
+  } else if (!issues.size) result.state = "satisfied";
   return result;
 }
 

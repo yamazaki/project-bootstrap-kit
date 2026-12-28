@@ -5,7 +5,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { reviewExternal, includeExternal, snapshot, acceptFindings, auditStats, createPlan, coverageSummary, diagnose, preflight, digest, evaluate, installed, json, readFile, reuseResult, safePath, seal, validatePlan } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
+import { inspectExternal, reviewExternal, includeExternal, snapshot, acceptFindings, auditStats, createPlan, coverageSummary, diagnose, preflight, digest, evaluate, installed, json, readFile, reuseResult, safePath, seal, validatePlan } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
 import { installProvider } from "../boilerplate/skills/security-gate/scripts/install.mjs";
 import { startAudit, readiness, staticMetadata } from "../boilerplate/skills/security-gate/scripts/audit-run.mjs";
 import { checkCloudflare, importCloudflare, importOsv, noDependencies, normalizeOsv, runOsv } from "../boilerplate/skills/security-gate/scripts/providers.mjs";
@@ -141,7 +141,7 @@ try {
       }
       const index = { ...Object.fromEntries(Object.entries(refs).map(([key, ref]) => [key, ref.sha256])),
         reportDigest: record.reportDigest, completedAt: record.completedAt, commit: record.commit, toolVersion: record.toolVersion,
-        profile: "standard", phasesCompleted: 6, staticOnly: true, seconds: 858, agentInvocations: 21,
+        profile: "standard", phasesCompleted: 6, staticOnly: true, seconds: a.seconds, agentInvocations: 21,
         additionalCostYen: 0, formatPassed: true, coveragePassed: true,
         filesDigest: digest(record.files), coverageDigest: digest(a.coverage), findingsDigest: digest(a.findingIds) };
       record.assurance = { ...a, validation: { path: "index", sha256: digest(readFile(local("index", index))) } };
@@ -171,6 +171,50 @@ try {
     assert.equal(check().externalAudit.unresolved, 3);
     prepare(base, { completed: false });
     assert.equal(check().assessment.progress.reported, "incomplete");
+    const waiting = { ...findings[0], resolved: false, needsValidation: true, disposition: undefined,
+      verification: undefined, verificationEvidence: undefined };
+    const runtimeItem = { id: waiting.id, isolatedRequired: true, impactKnown: true, impact: "test tenant",
+      basis: "requires observation", evidence: proof("runtime") };
+    const inspect = (changes = {}, quality = {}, items = [runtimeItem], extra = {}, dependencies = osv, materials = []) => {
+      const item = prepare(base, { findings: [waiting, ...findings.slice(1)], ...changes }, quality);
+      local("candidate", { report: "original", review: "review", receipt: "receipt",
+        runtime: { receiptDigest: item.integrity, items }, ...extra });
+      return inspectExternal(base, "candidate", { osv: dependencies }, materials);
+    };
+    for (const [seconds, status] of [[undefined, "missing"], [0, "invalid"], ["5", "invalid"], [900, "within_limit"], [901, "exceeded"]]) {
+      const result = inspect({}, { seconds });
+      assert.equal(result.candidate.duration.secondsStatus, status);
+      assert.equal(result.runtimeOnly, seconds === 900, JSON.stringify(result.blockers));
+      assert.equal(result.gate.state, "BLOCKED");
+      assert.equal(result.candidate.ownerDecision, "pending");
+      assert.equal(result.externalTest, "not_granted");
+      assert.equal(result.release, "not_granted");
+    }
+    assert(inspect({}, { coverage: [{ coverage_id: "boundary", status: "candidate", findingId: waiting.id }] }).runtimeOnly);
+    for (const args of [
+      [{ exclusions: "unknown" }], [{ unverified: ["other"] }], [{ findings: [waiting, { ...waiting, id: "issue-2" }, findings[2]] }],
+      [{}, { supplement: {} }], [{}, { independent: false }], [{}, { validation: null, execution: null }],
+      [{}, { findingIds: ["other"] }], [{}, {}, []], [{}, {}, [{ ...runtimeItem, impactKnown: false }]],
+      [{}, {}, [{ ...runtimeItem, evidence: null }]], [{}, {}, [runtimeItem, runtimeItem]],
+      [{}, {}, undefined, { runtime: { receiptDigest: "stale", items: [runtimeItem] } }],
+      [{}, {}, undefined, {}, seal({ ...osv, databaseAt: "2020-01-01T00:00:00Z" })],
+    ]) assert.equal(inspect(...args).runtimeOnly, false);
+    const extra = prepare(base, { unverified: ["other"] });
+    const combined = inspect({}, {}, undefined, {}, osv, [extra]);
+    assert(!combined.runtimeOnly);
+    assert.equal(combined.gate.externalMaterials[0].material, "accepted");
+    assert(combined.blockers.includes("external: unverified") && combined.blockers.includes("cloudflare: not_run"));
+    const expired = json(path.join(f.outputRoot, "decision"));
+    assert(inspect({}, {}, undefined, { ...expired, expiresAt: expired.decidedAt }).candidate.reasons.includes("owner_decision"));
+    inspect();
+    fs.unlinkSync(path.join(f.outputRoot, "decision"));
+    const previewCli = (...args) => spawnSync(process.execPath, [gateCli, "inspect-external", "--plan", local("plan", base),
+      "--osv-result", local("osv", osv), "--candidate", "candidate", ...args], { encoding: "utf8" });
+    const preview = previewCli();
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.equal(JSON.parse(preview.stdout).runtimeOnly, true);
+    assert.equal(previewCli("--save", path.join(f.outputRoot, "saved")).status, 1);
+    assert.equal(evaluate(base, { externalAudit: "candidate", osv }).state, "BLOCKED");
     const receipt = prepare(base);
     const generated = spawnSync(process.execPath, [gateCli, "external-index", "--plan", local("plan", base),
       "--review", path.join(f.outputRoot, "review")], { encoding: "utf8" });
