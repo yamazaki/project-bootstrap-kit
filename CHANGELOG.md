@@ -4,6 +4,12 @@
 
 ### Distribution
 
+## v0.28.0 - 2026-12-29
+
+### Distribution
+
+- security-gate の start-audit に任意の progress 照会を追加。終了受理件数、未終了の試行 ID、最終受理からの経過時間を確認できる。rehearse-audit で同じ送受信を証跡を作らずに練習できる。
+
 ## v0.27.1 - 2026-12-29
 
 ### Distribution

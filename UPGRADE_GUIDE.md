@@ -4,6 +4,10 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.28.0 監査中の照会と任意の練習
+
+development の各配布先で通常の state scan・plan 後、security-gate の scripts/audit-run.mjs、scripts/security-gate.mjs、references/commands.md を固有変更を保ってまとめて apply し再 scan する。state がなければ同じ3ファイルを手動統合する。profile・設定変更は不要。旧版の実行中プロセスには progress を送らない。復旧時は skill・state・baseline を一緒に戻す。
+
 ## v0.27.1 監査対象の経路確認
 
 development の各配布先で通常の state scan・plan 後、security-gate の scripts/security-lib.mjs と references/commands.md を固有変更を保って apply し再 scan する。state がない場合は同じ2ファイルを手動統合する。profile・設定変更は不要。復旧時は skill・state・baseline を一緒に戻す。

@@ -706,6 +706,37 @@ try {
     put(root, "run-metadata.json", { ...staticMetadata(exec, ticket, run), target_execution_performed: true });
     assert.throws(() => receive(plan), /source_only_required/u);
   });
+  await test("rehearsal shares the wire protocol without issuing evidence", async f => {
+    const before = fs.readdirSync(f.outputRoot);
+    const query = { event: "progress" };
+    const pair = [launch("A"), launch("B"), end("B")];
+    function play(rows, reason) {
+      const result = spawnSync(process.execPath, [gateCli, "rehearse-audit"], { cwd: f.outputRoot,
+        input: rows.map(row => JSON.stringify(row) + "\n").join(""), encoding: "utf8", timeout: 5000 });
+      assert.equal(result.status, reason ? 2 : 0, result.stderr);
+      const replies = result.stdout.trim().split("\n").map(line => JSON.parse(line));
+      assert.equal(replies.length, rows.length + 1);
+      assert(replies.every(r => r.rehearsal === true && !r.ticket && !r.runDigest && !r.integrity));
+      assert.equal(replies.at(-1).stopReason, reason);
+      return replies;
+    }
+    const replies = play([query, ...pair, query, query, end("A"), { event: "finish" }], null);
+    assert.equal(replies[1].sinceLastAcceptedMs, null);
+    assert.equal(replies[5].ended, 1);
+    assert.deepEqual(replies[5].pendingIds, ["A"]);
+    assert(replies[6].sinceLastAcceptedMs >= replies[5].sinceLastAcceptedMs);
+    assert.equal(replies[7].attempts, 2);
+    assert.equal(replies[7].committedYen, 0);
+    assert(replies[7].remainingMs <= replies[4].remainingMs);
+    assert.equal(replies[8].status, "rehearsed");
+    assert.equal(replies[8].ended, 2);
+    assert.deepEqual(replies[8].pendingIds, []);
+    assert.equal(play([...pair, end("B")], "invalid_attempt_end").at(-1).ended, 1);
+    assert.deepEqual(play([...pair, { ...end("A"), costYen: 1 }], "cost").at(-1).pendingIds, ["A"]);
+    play([...pair, { event: "finish" }], "unfinished_attempt");
+    play([{ ...launch("A"), reserveSeconds: 121 }], "time");
+    assert.deepEqual(fs.readdirSync(f.outputRoot), before);
+  });
   await test("interactive coordinator emits a ticket before dispatch and a separate digest before inspection", async f => {
     const plan = await setupRun(f), request = preflight(plan);
     const args = ["--plan", put(f.outputRoot, "plan", plan), "--approve-plan", plan.integrity];
@@ -723,6 +754,14 @@ try {
       for (const row of [launch("1"), launch("2"), end("2"), end("1")]) {
         child.stdin.write(JSON.stringify(row) + "\n");
         assert.equal((await next()).accepted, true);
+        if (row.event === "end") {
+          child.stdin.write('{"event":"progress"}\n');
+          const view = await next();
+          assert.equal(view.status, "progress");
+          assert.equal(view.ended, row.id === "2" ? 1 : 2);
+          assert.deepEqual(view.pendingIds, row.id === "2" ? ["1"] : []);
+          assert(view.sinceLastAcceptedMs >= 0);
+        }
       }
       const source = cfReport(f, plan);
       for (const name of fs.readdirSync(source)) if (name !== "run-metadata.json") fs.copyFileSync(path.join(source, name), path.join(root, name));
