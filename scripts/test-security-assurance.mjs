@@ -424,6 +424,74 @@ try {
     prepare(next, {}, { supplement: { ...supplement, files: [] } });
     assert.equal(evaluate(next, updated).state, "BLOCKED");
   });
+  for (const variant of ["mixed", "added", "generated"]) await test("external delta: " + variant, async f => {
+    const source = Array.from({ length: 16 }, (_, i) => "src/unit" + i + ".js");
+    for (const name of source) put(f.target, name, "export default 1");
+    const { prepare, runs, review, findings, local, proof } = await externalFixture(f, ["boundary"], [], false);
+    if (variant === "mixed") for (const name of source) put(f.target, name, "export default 2");
+    if (variant !== "generated") {
+      put(f.target, "notes.md", "local record");
+      fixtureGit(f.target, "add", "src", "notes.md");
+      fixtureGit(f.target, "commit", "-qm", "candidate");
+    }
+    if (variant !== "added") for (let i = 0; i < 3; i++) put(f.target, "out/" + i, "built " + i);
+    const plan = f.make({ estimate: null });
+    const osv = evidenceResult(f, plan, "osv");
+    const check = () => evaluate(plan, { ...runs, osv });
+    const first = prepare(plan);
+    assert.equal(first.material, "accepted");
+    assert.equal(check().state, "BLOCKED");
+    const delta = first.differences.delta;
+    assert.equal(delta.files?.length, { mixed: 20, added: 1, generated: 3 }[variant], JSON.stringify(delta));
+    if (variant !== "generated") assert.equal(delta.files.find(r => r.kind === "added").before, null);
+    const { state, ...binding } = delta;
+    const common = { reviewer: "second team", completedAt: new Date().toISOString(), independent: true, impact: "API and build" };
+    const affected = ["src/api.js", ...delta.files.filter(r => r.kind === "generated").slice(0, 1).map(r => r.path)];
+    const result = { deltaDigest: delta.deltaDigest, affected, passed: true, results: "checked affected paths" };
+    const inputs = snapshot(f.target, ["."]).entries.filter(r => source.includes(r.path));
+    const outputs = delta.files.filter(r => r.kind === "generated").map((r, i) => ({
+      path: r.path, hash: r.after, inputs, conditions: "locked build", evidence: proof("build-record"), distributed: !i,
+      destination: !i ? "worker" : undefined, basis: "checked deployment manifest" }));
+    const ref = (path, value) => ({ path, sha256: digest(readFile(local(path, value))) });
+    const submit = (changes = {}, verify = {}, regress = {}, original = {}) => {
+      const supplement = { ...binding, ...common, noGaps: true,
+        verification: ref("follow", { ...result, ...common, outputs, gaps: [], ...verify }),
+        regression: ref("tests", { ...result, ...regress }), ...changes };
+      return prepare(plan, original, { supplement });
+    };
+    submit();
+    assert.equal(check().externalAudit.state, "satisfied", JSON.stringify(check().externalAudit));
+    assert.equal(check().state, "READY");
+    local("candidate", { report: "original", receipt: "receipt", review: "review" });
+    const inspect = () => inspectExternal(plan, "candidate", { osv }, []);
+    assert.equal(inspect().candidate.supplement, true);
+    for (const args of [
+      [{ files: delta.files.slice(1) }], [{ files: [...delta.files, delta.files[0]] }],
+      [{ files: delta.files.map(r => ({ ...r, after: digest("wrong") })) }],
+      [{ files: delta.files.filter(r => r.kind === "tracked") }],
+      [{ deltaDigest: digest("other") }], [{}, { gaps: ["unknown"] }], [{}, {}, { affected: [] }],
+      [{}, {}, { deltaDigest: digest("other") }], [{}, { independent: false }],
+      [{}, {}, {}, { files: review.files.filter(r => r.path !== source[0]) }],
+      [{}, {}, {}, { completedAt: "2020-01-01T00:00:00Z" }],
+      ...(outputs.length ? [[{}, { outputs: [] }], [{}, { outputs: outputs.map(r => ({ ...r, evidence: null })) }], [{}, { outputs: outputs.map(r => ({ ...r, distributed: null })) }],
+        [{}, { outputs: outputs.map(r => ({ ...r, inputs: [] })) }], [{}, { outputs: outputs.map(r => ({ ...r, basis: "" })) }]] : []),
+    ]) {
+      submit(...args);
+      assert.equal(check().state, "BLOCKED");
+      assert(inspect().candidate.reasons.length);
+    }
+    const waiting = { ...findings[0], resolved: false, needsValidation: true, disposition: undefined };
+    const item = submit({}, {}, {}, { findings: [waiting, ...findings.slice(1)] });
+    assert.equal(check().state, "BLOCKED");
+    local("candidate", { report: "original", receipt: "receipt", review: "review",
+      runtime: { receiptDigest: item.integrity, items: [{ id: waiting.id, isolatedRequired: true, impactKnown: true,
+        impact: "tenant", basis: "observation", evidence: proof("observation") }] } });
+    assert.equal(inspect().runtimeOnly, true);
+    assert.equal(inspect().release, "not_granted");
+    fixtureGit(f.target, "rm", "-q", source[0]);
+    fixtureGit(f.target, "commit", "-qm", "delete");
+    assert.equal(prepare(f.make({ estimate: null })).differences.delta.state, "full_review");
+  });
   await test("external material binds local review without a request or estimate", f => {
     for (const args of [["init", "-q"], ["add", "."], ["commit", "-qm", "fixture"]]) {
       assert.equal(spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",

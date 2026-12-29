@@ -297,7 +297,33 @@ node <skill>/scripts/security-gate.mjs review-external --plan <local-plan> --rep
 node <skill>/scripts/security-gate.mjs gate --plan <local-plan> --external-audit decision.json --osv-result <osv-result>
 ```
 
-For fixes in a descendant commit, include assurance.supplement before intake. Record the current commit and sourceFingerprint, original reportDigest, independent reviewer (reviewer and independent), impact, noGaps, completedAt (UTC with milliseconds between original completion and intake), separate verification and regression evidence references, and files with path, before and after SHA-256 and covered true for every changed tracked file. Require independent review of all affected boundaries. Missing, unknown or newly unreviewed assets remain blocked. This never refreshes the original completion date.
+### Independent follow-up for a changed candidate
+
+Freeze the candidate after updating tools, committing tracked changes and building. Keep evidence outside the snapshot. Before commissioning work, preview review-external against the unchanged original inventory. Check differences.delta (also candidate.delta in inspect-external). This is a scope diagnosis only. Review all other blockers separately.
+
+- supplementable covers tracked edits and additions, including additions alone. An added path has before null and counts once even if missingTracked and reduced both list it.
+- build_evidence_required also permits changed existing generated files at the same commit. The original inventory must identify each as generated with a documented basis. Verify actual inputs, build conditions and deployment records even for maps and documentation.
+- full_review gives a reason. Restore missing history or evidence and retry. If the original omitted tracked files, the candidate deletes, renames or changes executable mode, an output has unknown origin, or impact cannot be bounded, obtain a new full review. No exemption by extension or path.
+
+Copy commit, sourceFingerprint, reportDigest, files and deltaDigest from differences.delta into assurance.supplement unchanged. The digest covers the plan, old commit and inventory, and the entire ordered change list. Add these fields (replace placeholders with actual evidence):
+
+```json
+{"reviewer":"Independent team","independent":true,"impact":"Route and unchanged access check","noGaps":true,"completedAt":"2026-01-02T03:04:05.000Z","verification":{"path":"review.json","sha256":"<hash>"},"regression":{"path":"tests.json","sha256":"<hash>"}}
+```
+
+Both JSON records include the same deltaDigest, passed true, actual results and the same nonempty affected list of current paths, including unchanged impact targets. For example, tests.json can contain:
+
+```json
+{"deltaDigest":"<digest>","passed":true,"results":"Route and access tests passed","affected":["src/auth.js","out/app.js"]}
+```
+
+In review.json give the independent results, repeat reviewer, independent, impact and completedAt from the supplement, add gaps (empty only after reconciliation), and include one outputs row per changed generated file. Example row:
+
+```json
+{"path":"out/app.js","hash":"<after>","inputs":[{"path":"src/app.js","hash":"<current hash>"}],"conditions":"Locked release build","distributed":true,"destination":"worker","basis":"Matched deployment manifest","evidence":{"path":"build.log","sha256":"<hash>"}}
+```
+
+Each shipped output must appear in affected. For a non-shipped output set distributed false and give evidence proving exclusion. A shared build record is allowed. Check input completeness, evidence authenticity, actual deployment and impact with the reviewer. Hashes cannot establish these facts. Include changes to the evaluator itself in independent review. Keep the original deadline. Use UTC milliseconds between original completion and intake. Repeat steps 5–7 with new records and decisions. For tracked edits alone the legacy supplement without deltaDigest still accepts files with path, before, after and covered true plus the original common fields and separate evidence references.
 
 The receipt can still list the original differences. Gate reports externalAudit.supplement when the follow-up accounts for them. externalAudit.state satisfied meets only the code requirement. Inspect overall state, remaining blockers and owner review separately. A missing or invalid decision file, changed evidence, unmet conditions or expired approval blocks the gate. A stale plan requires a fresh comparison.
 

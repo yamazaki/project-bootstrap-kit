@@ -743,6 +743,83 @@ function compareExternalFiles(plan, files) {
   return { ...diff, manifest: "compared" };
 }
 
+// Read both committed trees, including executable bits. Never use paths from a report as Git arguments.
+function committedFiles(target, commit) {
+  const options = { cwd: target, timeout: 15000, maxBuffer: 540 * 1024 * 1024,
+    env: { PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" } };
+  const run = (args, input) => {
+    const result = spawnSync("git", args, { ...options, input });
+    if (result.status !== 0) fail("Unavailable Git history.");
+    return result.stdout;
+  };
+  const tree = new TextDecoder("utf-8", { fatal: true }).decode(run(["ls-tree", "-rz", "-l", commit]));
+  const rows = tree.split("\0").filter(Boolean).map(line => {
+    const match = /^(100644|100755) blob ([a-f0-9]+) +(\d+)\t(.+)$/u.exec(line);
+    if (!match) fail("Unsupported tree entry.");
+    return { mode: match[1], oid: match[2], size: Number(match[3]), name: relative(match[4]) };
+  });
+  if (rows.length > 100000 || rows.some(r => r.size > 64 * 1024 * 1024) ||
+      rows.reduce((n, r) => n + r.size, 0) > 512 * 1024 * 1024) fail("Tree exceeds snapshot bounds.");
+  const bytes = run(["cat-file", "--batch"], rows.map(r => r.oid + "\n").join(""));
+  let offset = 0;
+  const files = new Map();
+  for (const row of rows) {
+    const header = row.oid + " blob " + row.size + "\n";
+    if (bytes.toString("ascii", offset, offset + header.length) !== header) fail("Missing blob.");
+    offset += header.length;
+    files.set(row.name, { mode: row.mode, hash: digest(bytes.subarray(offset, offset + row.size)) });
+    offset += row.size;
+    if (bytes[offset++] !== 10) fail("Invalid blob.");
+  }
+  return files;
+}
+
+function externalDelta(plan, review, reportDigest, diff) {
+  const stop = (reason, path) => ({ state: "full_review", reason, path });
+  const commit = plan.sourceIdentity?.commit;
+  if (!commit || typeof review.commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(review.commit) ||
+      !diff.trackedKnown || diff.manifest !== "compared") return stop("missing_history_or_inventory");
+  try {
+    if (spawnSync("git", ["merge-base", "--is-ancestor", review.commit, commit], {
+      cwd: plan.target, timeout: 5000, env: { PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
+    }).status !== 0) return stop("history");
+    const old = committedFiles(plan.target, review.commit);
+    const head = commit === review.commit ? old : committedFiles(plan.target, commit);
+    const prior = new Map(review.files.map(r => [r.path, r]));
+    const current = new Map(snapshot(plan.target, plan.scopes).entries.map(r => [r.path, r]));
+    const files = [];
+    for (const [name, entry] of old) {
+      if (entry.hash !== prior.get(name)?.hash) return stop("original_inventory", name);
+      if (entry.mode !== head.get(name)?.mode) return stop("deletion_rename_or_mode", name);
+    }
+    for (const [name, entry] of head) {
+      const local = current.get(name);
+      if (entry.hash !== local?.hash || (entry.mode === "100755") !== !!(local.mode & 0o100)) return stop("uncommitted", name);
+      if (!old.has(name) && prior.has(name)) return stop("tracking_changed", name);
+      if (entry.hash !== old.get(name)?.hash) files.push({ path: name, kind: old.has(name) ? "tracked" : "added",
+        before: old.get(name)?.hash ?? null, after: entry.hash });
+    }
+    for (const [name, local] of current) {
+      if (head.has(name)) continue;
+      const entry = prior.get(name);
+      if (!entry) return stop("unknown_origin", name);
+      if (entry.hash === local.hash) continue;
+      if (entry.generated !== true || !documented(entry.basis)) return stop("unknown_output", name);
+      files.push({ path: name, kind: "generated", before: entry.hash, after: local.hash });
+    }
+    if (diff.distributionImpact.length || diff.unknown.some(name => !current.has(name))) return stop("missing_output");
+    if (!files.length) return stop("no_verifiable_change");
+    const kinds = new Map(files.map(row => [row.path, row.kind]));
+    for (const [reason, kind] of Object.entries({ missingTracked: "added", reduced: "added",
+      changedTracked: "tracked", unknown: "generated" })) {
+      if (diff[reason].some(name => kinds.get(name) !== kind)) return stop("unaccounted_difference");
+    }
+    const binding = { commit, sourceFingerprint: plan.sourceFingerprint, reportDigest, files };
+    return { state: files.some(r => r.kind === "generated") ? "build_evidence_required" : "supplementable",
+      ...binding, deltaDigest: digest([plan.integrity, review.commit, review.files, binding]) };
+  } catch { return stop("unsupported_or_unavailable_tree"); }
+}
+
 export function reviewExternal(plan, report, review, acceptDigest, now = new Date()) {
   validatePlan(plan, undefined, now);
   if (!review || typeof review !== "object" || Array.isArray(review) ||
@@ -772,6 +849,10 @@ export function reviewExternal(plan, report, review, acceptDigest, now = new Dat
   if (!differences.trackedKnown || differences.manifest !== "compared") gaps.push("file_identity");
   for (const key of ["missingTracked", "changedTracked", "reduced", "distributionImpact", "unknown"]) {
     if (differences[key].length) gaps.push(key);
+  }
+  if (gaps.includes("commit") || differences.changedTracked.length || differences.unknown.length ||
+      differences.reduced.length || differences.distributionImpact.length) {
+    differences.delta = externalDelta(plan, review, reportDigest, differences);
   }
   if (!Array.isArray(review.unverified) || review.unverified.length) gaps.push("unverified");
   if (!Array.isArray(review.findings)) gaps.push("findings");
@@ -987,7 +1068,7 @@ function assessExternalAudit(plan, decisionFile, now, inspect, decisions = []) {
       result.missingEvidence = ["execution", "ledger", "inventory", "provenance", "formatCheck", "coverageCheck", "validation"]
         .filter(key => !proof(a[key]));
       if (result.missingEvidence.length) issues.add("missing_evidence");
-      if (a.supplement !== undefined && !issues.has("commit") && !issues.has("changedTracked")) issues.add("unexpected_supplement");
+      result.delta = item.differences.delta;
     }
     if (proof(a.validation)) {
       try {
@@ -1026,14 +1107,13 @@ function assessExternalAudit(plan, decisionFile, now, inspect, decisions = []) {
         Array.isArray(a.findingIds) && digest([...a.findingIds].sort()) === digest(item.findings.map(f => f.id).sort());
       if (!result.runtimeMatched) issues.add("runtime_mapping");
     }
-    if (issues.has("commit") || issues.has("changedTracked")) {
-      if (verifiedSupplement(plan, review, item, proof, received)) {
-        // Only these two differences can be accounted for by a scoped follow-up.
-        issues.delete("commit");
-        issues.delete("changedTracked");
+    if (item.differences.delta) {
+      if (verifiedSupplement(plan, review, item, proof, received, file)) {
+        // The reproduced list accounts for every path in these categories.
+        for (const reason of ["commit", "changedTracked", "missingTracked", "reduced", "unknown"]) issues.delete(reason);
         result.supplement = true;
-      } else issues.add("supplement_required");
-    }
+      } else issues.add(item.differences.delta.files ? "supplement_required" : "full_review_required");
+    } else if (a.supplement !== undefined) issues.add("unexpected_supplement");
   } catch { issues.add("invalid_or_unavailable_evidence"); }
   result.reasons = [...issues];
   if (inspect) {
@@ -1048,28 +1128,44 @@ function assessExternalAudit(plan, decisionFile, now, inspect, decisions = []) {
   return result;
 }
 
-// A later revision requires independent evidence for every changed tracked file.
-// Missing, added, unclassified or distribution-impacting files remain blockers.
-function verifiedSupplement(plan, review, item, proof, received) {
+function verifiedSupplement(plan, review, item, proof, received, file) {
   const delta = review.assurance?.supplement;
-  const names = item.differences.changedTracked;
-  if (!delta || !names.length || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(review.commit) ||
-      !plan.sourceIdentity?.commit || review.commit === plan.sourceIdentity.commit ||
-      delta.sourceFingerprint !== plan.sourceFingerprint || delta.commit !== plan.sourceIdentity.commit ||
-      delta.reportDigest !== item.reportDigest || delta.independent !== true || !documented(delta.reviewer) ||
-      !documented(delta.impact) || delta.reviewer.trim() === review.owner.trim() ||
-      !proof(delta.verification) || !proof(delta.regression) ||
+  const expected = item.differences.delta;
+  if (!expected?.files || !delta || delta.sourceFingerprint !== expected.sourceFingerprint ||
+      delta.commit !== expected.commit || delta.reportDigest !== item.reportDigest ||
+      delta.independent !== true || !documented(delta.reviewer) || !documented(delta.impact) ||
+      delta.reviewer.trim() === review.owner.trim() || !proof(delta.verification) || !proof(delta.regression) ||
       delta.verification.sha256 === delta.regression.sha256 || delta.noGaps !== true ||
       typeof delta.completedAt !== "string" || new Date(delta.completedAt).toISOString() !== delta.completedAt ||
-      !(Date.parse(review.completedAt) <= Date.parse(delta.completedAt) && Date.parse(delta.completedAt) <= received.getTime()) ||
-      !Array.isArray(delta.files) || delta.files.length !== names.length) return false;
-  const ancestor = spawnSync("git", ["merge-base", "--is-ancestor", review.commit, delta.commit], {
-    cwd: plan.target, timeout: 5000, env: { PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
-  });
-  if (ancestor.status !== 0) return false;
-  const prior = new Map(review.files.map(entry => [entry.path, entry.hash]));
-  const current = new Map(snapshot(plan.target, plan.scopes).entries.map(entry => [entry.path, entry.hash]));
-  const pending = new Set(names);
-  return delta.files.every(row => pending.delete(row.path) && row.before === prior.get(row.path) &&
-    row.after === current.get(row.path) && row.covered === true) && !pending.size;
+      !(Date.parse(review.completedAt) <= Date.parse(delta.completedAt) && Date.parse(delta.completedAt) <= received.getTime())) return false;
+  if (!Object.hasOwn(delta, "deltaDigest")) {
+    // Preserve the original tracked-only evidence format.
+    const pending = new Map(expected.files.map(row => [row.path, row]));
+    return expected.files.every(row => row.kind === "tracked") && Array.isArray(delta.files) && delta.files.every(row => {
+      const match = pending.get(row.path);
+      return pending.delete(row.path) && row.before === match.before && row.after === match.after && row.covered === true;
+    }) && !pending.size;
+  }
+  if (delta.deltaDigest !== expected.deltaDigest || digest(delta.files) !== digest(expected.files)) return false;
+  const verification = json(file(delta.verification.path)), regression = json(file(delta.regression.path));
+  if (verification.reviewer !== delta.reviewer || verification.completedAt !== delta.completedAt ||
+      verification.impact !== delta.impact || verification.independent !== true ||
+      !Array.isArray(verification.gaps) || verification.gaps.length) return false;
+  const hashes = new Map(snapshot(plan.target, plan.scopes).entries.map(r => [r.path, r.hash]));
+  const affected = verification.affected;
+  if (!Array.isArray(affected) || !affected.length || new Set(affected).size !== affected.length ||
+      affected.some(name => !hashes.has(name)) || digest(affected) !== digest(regression.affected)) return false;
+  for (const record of [verification, regression]) {
+    if (record.deltaDigest !== expected.deltaDigest || record.passed !== true || !documented(record.results)) return false;
+  }
+  const outputs = new Map(expected.files.filter(r => r.kind === "generated").map(r => [r.path, r.after]));
+  if (!Array.isArray(verification.outputs ?? [])) return false;
+  for (const row of verification.outputs ?? []) {
+    if (!outputs.has(row.path) || outputs.get(row.path) !== row.hash || !outputs.delete(row.path) ||
+        !proof(row.evidence) || !documented(row.conditions) || !documented(row.basis) || typeof row.distributed !== "boolean" ||
+        !Array.isArray(row.inputs) || !row.inputs.length ||
+        !row.inputs.every(input => input.path !== row.path && sha256(input.hash) && hashes.get(input.path) === input.hash) ||
+        (row.distributed && (!documented(row.destination) || !affected.includes(row.path)))) return false;
+  }
+  return !outputs.size;
 }

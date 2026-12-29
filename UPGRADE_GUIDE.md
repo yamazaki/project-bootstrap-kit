@@ -4,6 +4,12 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.30.0 事後受領の差分補完
+
+development の通常 state scan・plan で両配布先の security-gate/scripts/security-lib.mjs、references/commands.md と docs/SECURITY_ASSURANCE.md の固有変更を確認し、apply・再 scan する。state がなければ手動統合する。profile 変更不要。復旧時は共通ファイルと state・baseline を戻し履歴に追記する。
+
+旧原本・明細・受領票を保存する。更新した判定処理も独立確認の対象に含める。更新とビルドの後に候補を固定し、新計画で原本を再比較する。旧票や責任者判断は転用せず、commands.md の差分手順で新しい票と判断を得る。
+
 ## v0.29.0 事後受領の静的範囲と複数指摘
 
 development の通常 state scan・plan で各配布先の security-gate/scripts/security-lib.mjs、security-gate/references/commands.md と docs/SECURITY_ASSURANCE.md を確認し、固有変更を保って apply・再 scan する。state がなければ同じファイルを手動統合する。profile と方針の変更は不要。復旧時は3ファイルと state・baseline を一緒に戻す。
