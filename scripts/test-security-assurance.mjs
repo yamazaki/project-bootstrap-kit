@@ -144,9 +144,9 @@ try {
       }
     }
   });
-  await test("retroactive gate: verified evidence satisfies code only, all independent blockers survive", async f => {
+  async function externalFixture(f, requiredCoverageIds, outOfScopeIds, before) {
     const policy = "docs/SECURITY_ASSURANCE.json";
-    put(f.target, policy, { ...f.make().policy, requiredCoverageIds: ["boundary"] });
+    put(f.target, policy, { ...f.make().policy, requiredCoverageIds, outOfScopeIds });
     put(f.target, "package-lock.json", "{}\n");
     fixtureGit(f.target, "init", "-q");
     fixtureGit(f.target, "add", ".");
@@ -189,7 +189,7 @@ try {
       const preview = reviewExternal(plan, report, record);
       const item = reviewExternal(plan, report, record, preview.binding);
       local("receipt", item);
-      local("decision", { decision: "accept_code_audit", owner: plan.policy.owner, reason: "checked scope and origin",
+      if (!before) local("decision", { decision: "accept_code_audit", owner: plan.policy.owner, reason: "checked scope and origin",
         confirmation, decidedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 3600000).toISOString(),
         report: "original", receipt: "receipt", review: "review", receiptDigest: item.integrity, ...override });
       return item;
@@ -201,6 +201,113 @@ try {
       exitCode: 0, inputs: base.inputs, toolVersion: f.osv.version, toolDigest: f.osv.assets[0].sha256 });
     const osv = importOsv(base, dir, base.integrity);
     const runs = { externalAudit: "decision", osv };
+    return { base, runs, findings, prepare, confirmation, osv, local, proof, review, inventory, extras, refs };
+  }
+  for (const before of [true, false]) for (const [count, legacy, multi] of [[0], [1], [2], [2, true], [2, false, true]])
+  await test(`external coverage: before=${before}, exclusions=${count}, legacy=${!!legacy}, multi=${!!multi}`, async f => {
+    const requiredCoverageIds = Array.from({ length: 12 }, (_, i) => "unit-" + i);
+    const outOfScopeIds = ["deployed", "isolated"];
+    const { base, runs, findings, prepare, confirmation, osv, local, proof } =
+      await externalFixture(f, requiredCoverageIds, outOfScopeIds, before);
+    const pair = findings.slice(0, 2).map(f => f.id);
+    const coverage = requiredCoverageIds.map(coverage_id => ({ coverage_id, status: "covered" }));
+    const ids = outOfScopeIds.slice(0, count);
+    coverage.push(...ids.map(coverage_id => ({ coverage_id, status: "out_of_scope" })));
+    if (multi) coverage[0] = { coverage_id: "unit-0", status: "candidate", findingId: pair[0] };
+    const pending = findings.slice(0, multi ? 2 : 1).map(({ id, relation, severity }) =>
+      ({ id, relation, severity, resolved: false, needsValidation: true }));
+    const item = prepare(base, { exclusions: ids.join(",") || "none",
+      findings: before ? [...pending, ...findings.slice(pending.length)] : findings }, { coverage });
+    assert.equal(item.material, "accepted");
+    const originalLedger = readFile(path.join(f.outputRoot, "ledger"));
+    const binding = { planDigest: base.integrity, receiptDigest: item.integrity };
+    const choices = ids.map(coverageId => ({ ...binding, kind: "external_coverage", coverageId,
+      disposition: "outside_plan", boundaryPending: false, owner: base.policy.owner, reason: "private scope reason",
+      confirmation, followUp: "private observation task", decidedAt: item.reviewedAt,
+      expiresAt: new Date(Date.now() + 3600000).toISOString() }));
+    if (before) local("candidate", { report: "original", review: "review", receipt: "receipt",
+      runtime: { receiptDigest: item.integrity, items: pending.map(({ id }) => ({ id, isolatedRequired: true,
+        impactKnown: true, impact: "fixture", basis: "observation", evidence: proof("runtime-" + id) })) } });
+    const run = rows => before ? inspectExternal(base, "candidate", { osv, decisions: rows }, [])
+      : evaluate(base, runs, new Date(), rows);
+    const passes = r => before ? r.runtimeOnly : r.state === "READY";
+    const records = choices.slice();
+    if (multi) {
+      const link = { ...binding, kind: "external_links", coverageId: "unit-0", findingIds: pair, evidence: proof("links") };
+      records.push(link);
+      for (const change of [{ findingIds: [] }, { findingIds: [pair[1]] }, { evidence: null },
+        { findingIds: [...pair, "unknown"] }, { findingIds: [...pair, pair[0]] }, { receiptDigest: "wrong" },
+        { coverageId: "unit-1" }]) assert(!passes(run([...choices, { ...link, ...change }])));
+      assert(!passes(run([...records, link])));
+      if (before) {
+        assert(!passes(run(choices)));
+        assert.deepEqual(run(records).candidate.pendingCoverageFindingIds, pair);
+      }
+    }
+    const fallback = run(legacy ? choices.map(c => ({ ...c, kind: "coverage", resultDigest: item.integrity })) : []);
+    assert.equal(passes(fallback), !count);
+    if (before) {
+      assert.equal(fallback.candidate.runtimeMatched, true);
+      assert.equal(fallback.candidate.pendingScopeDecisions, count);
+      assert(!fs.existsSync(path.join(f.outputRoot, "decision")));
+    }
+    const answer = run(records);
+    assert(passes(answer), JSON.stringify(answer.blockers ?? answer.blocked));
+    assert.equal((answer.candidate ?? answer.externalAudit).followUpUnits, count);
+    assert(!JSON.stringify(answer).includes("private scope reason"));
+    if (before) {
+      assert.equal(answer.candidate.ownerDecision, "pending");
+      assert.equal(answer.gate.state, "BLOCKED");
+      assert.equal(answer.externalTest, "not_granted");
+      assert.equal(answer.release, "not_granted");
+    }
+    if (count === 2) {
+      if (!before) {
+        const later = new Date(Date.now() + 1000);
+        const late = [{ ...records[0], decidedAt: later.toISOString() }, ...records.slice(1)];
+        assert.equal(evaluate(base, runs, later, late).state, "BLOCKED");
+      }
+      assert(!passes(run(records.slice(1))));
+      assert(!passes(run([...records, records[0]])));
+      for (const change of [{ planDigest: "other" }, { receiptDigest: "other" }, { owner: "other" },
+        { reason: "" }, { followUp: "" }, { boundaryPending: true }, { disposition: "required" },
+        { confirmation: null }, { coverageId: "unit-0" }, { expiresAt: "2000-01-01T00:00:00.000Z" },
+        { decidedAt: "2000-01-01T00:00:00.000Z" }, { expiresAt: "2099-01-01T00:00:00.000Z" }])
+        assert(!passes(run([{ ...records[0], ...change }, ...records.slice(1)])));
+      assert(!passes(before ? inspectExternal(base, "candidate", { decisions: records }, [])
+        : evaluate(base, { externalAudit: "decision" }, new Date(), records)));
+      const proc = spawnSync(process.execPath, [gateCli, before ? "inspect-external" : "gate", "--plan", local("plan", base),
+        "--osv-result", local("osv", osv), "--decisions", local("choices", records),
+        ...(before ? ["--candidate", "candidate"] : ["--external-audit", "decision"])], { encoding: "utf8" });
+      assert.equal(proc.status, 0, proc.stderr + proc.stdout);
+      assert(passes(JSON.parse(proc.stdout)));
+    }
+    assert.deepEqual(readFile(path.join(f.outputRoot, "ledger")), originalLedger);
+  });
+  for (const variant of ["array", "missing", "conflict", "undeclared", "mandatory", "allOutside"]) {
+    await test("external ledger validation: " + variant, async f => {
+      const { base, runs, prepare, proof, confirmation } =
+        await externalFixture(f, variant === "allOutside" ? [] : ["boundary"], ["later"], false);
+      const pair = ["issue-1", "issue-2"];
+      const row = { coverage_id: "boundary", status: "candidate", findingIds: pair };
+      const excluded = { coverage_id: "later", status: "out_of_scope" };
+      if (variant === "conflict") row.findingId = "issue-3";
+      const coverage = variant === "undeclared" ? [row, { ...excluded, coverage_id: "other" }]
+        : variant === "mandatory" ? [{ ...excluded, coverage_id: "boundary" }]
+        : variant === "allOutside" ? [excluded] : [row];
+      const item = prepare(base, {}, { coverage });
+      const binding = { planDigest: base.integrity, receiptDigest: item.integrity };
+      const choices = variant === "missing" ? [{ ...binding, kind: "external_links", coverageId: "boundary",
+        findingIds: pair.slice(0, 1), evidence: proof("partial") }] : coverage.filter(r => r.status === "out_of_scope")
+        .map(r => ({ ...binding, kind: "external_coverage", coverageId: r.coverage_id, owner: base.policy.owner,
+          boundaryPending: false, reason: "observation", confirmation, disposition: "outside_plan", followUp: "later",
+          decidedAt: item.reviewedAt, expiresAt: new Date(Date.now() + 3600000).toISOString() }));
+      assert.equal(evaluate(base, runs, new Date(), choices).state, variant === "array" ? "READY" : "BLOCKED");
+    });
+  }
+  await test("retroactive gate: verified evidence satisfies code only, all independent blockers survive", async f => {
+    const { base, runs, findings, prepare, osv, local, proof, review, inventory, extras, refs } =
+      await externalFixture(f, ["boundary"], [], false);
     const check = () => evaluate(base, runs);
     const cli = (...args) => spawnSync(process.execPath, [gateCli, "gate", "--plan", local("plan", base),
       "--osv-result", local("osv", osv), "--external-audit", "decision", ...args], { encoding: "utf8" });

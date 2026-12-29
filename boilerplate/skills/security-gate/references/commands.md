@@ -284,10 +284,10 @@ Use one full local comparison plan without an audit role or request. Obtain OSV 
 
 1. As the receiver, reconcile the actual originals with the local review described above. Verify the delivery channel, auditor independence, six phases, parent measurements, both validator outcomes, completeness and actual coverage. Only a full standard or deep static audit qualifies. Review all changes, file modes, exclusions and shipped assets. The CLI checks integrity and consistency. It cannot authenticate people, interpret arbitrary reports or prove that an omitted finding never existed.
 2. Use paths relative to the plan's private output root inside records and for --external-audit. Each evidence reference below is an object with path and sha256 (lowercase digest of the exact bytes). Preserve original evidence. If normalization is needed, keep a separate JSON copy with source references. Never derive audited files from today's project.
-3. Add assurance to the local review. Record profile, phasesCompleted, staticOnly, validatorsPassed (2), formatPassed, coveragePassed, independent, authentic, measured seconds, agentInvocations, additionalCostYen, gaps (empty only when verified) and findingIds from the full original list. Include evidence references execution, provenance, formatCheck and coverageCheck (distinct validator outputs), inventory (JSON equal to files), and ledger (JSON equal to assurance.coverage). Use coverage rows with coverage_id and status covered, or candidate with findingId linked to a resolved finding. Unconfirmed exclusions cannot qualify. Include every required policy ID.
+3. Add assurance to the local review. Record profile, phasesCompleted, staticOnly, validatorsPassed (2), formatPassed, coveragePassed, independent, authentic, measured seconds, agentInvocations, additionalCostYen, gaps (empty only when verified) and findingIds from the full original list. Include evidence references execution, provenance, formatCheck and coverageCheck (distinct validator outputs), inventory (JSON equal to files), and ledger (JSON equal to assurance.coverage). Preserve every original coverage row, including its coverage_id and status. Checked units must be covered or candidate with every linked finding resolved for qualification. See the scope records below for out_of_scope. Include every required policy ID.
 4. For every finding preserve its original ID and original report. Record the current assessment with needsValidation false, resolved true, disposition fixed or dismissed, verification and a verificationEvidence reference only after actual verification. Preserve prior IDs and reasons as above. Risk acceptance alone cannot clear these checks.
 5. Generate the comparison index below. This copies observations and checks evidence hashes. Inspect the index against the independent records. Add its file reference as assurance.validation in a new local review. Preview and accept that review as described above. Never infer that a validator passed from a file's existence.
-6. After acceptance, obtain the actual owner's decision for this receipt. Store the trusted decision privately. Use decision accept_code_audit, owner, reason, confirmation (evidence reference), receiptDigest (receipt.integrity), receipt, review and report (relative paths), decidedAt and expiresAt (UTC with milliseconds, e.g. 2026-01-01T00:00:00.000Z). Expiry must fall within the original baseline lifetime. Verify the confirmation independently. This decision does not authorize the past execution.
+6. After acceptance, check scope records and inspect the remaining blockers first. Once resolved, obtain the actual owner's decision for this receipt. Store the trusted decision privately. Use decision accept_code_audit, owner, reason, confirmation (evidence reference), receiptDigest (receipt.integrity), receipt, review and report (relative paths), decidedAt and expiresAt (UTC with milliseconds, e.g. 2026-01-01T00:00:00.000Z). Expiry must fall within the original baseline lifetime. Verify the confirmation independently. This decision does not authorize the past execution.
 7. Run gate. Do not also pass the selected receipt as supplemental material or supply a planned code result or rejection. Pass other applicable receipts with --external-material. Repeat the comparison when the target changes. No old decision transfers. Diagnose accepts --external-audit and --previous-external-audit for their respective plans.
 
 ```text
@@ -300,6 +300,38 @@ node <skill>/scripts/security-gate.mjs gate --plan <local-plan> --external-audit
 For fixes in a descendant commit, include assurance.supplement before intake. Record the current commit and sourceFingerprint, original reportDigest, independent reviewer (reviewer and independent), impact, noGaps, completedAt (UTC with milliseconds between original completion and intake), separate verification and regression evidence references, and files with path, before and after SHA-256 and covered true for every changed tracked file. Require independent review of all affected boundaries. Missing, unknown or newly unreviewed assets remain blocked. This never refreshes the original completion date.
 
 The receipt can still list the original differences. Gate reports externalAudit.supplement when the follow-up accounts for them. externalAudit.state satisfied meets only the code requirement. Inspect overall state, remaining blockers and owner review separately. A missing or invalid decision file, changed evidence, unmet conditions or expired approval blocks the gate. A stale plan requires a fresh comparison.
+
+### Private scope records for an existing static audit (v0.29.0)
+
+After receipt, pass one private JSON array via --decisions to both commands below, alongside any dependency decisions in that array. The example shows one exclusion and a separate candidate with two findings. Repeat external_coverage for each excluded unit. Replace placeholders with verified values. Keep these records out of the original ledger, review and candidate.
+
+```json
+[
+  {
+    "kind": "external_coverage", "coverageId": "deployed",
+    "planDigest": "<plan.integrity>", "receiptDigest": "<receipt.integrity>",
+    "owner": "<policy.owner>", "disposition": "outside_plan", "boundaryPending": false,
+    "reason": "Only observable after deployment. Static boundary checked.",
+    "confirmation": {"path": "scope-confirmation.md", "sha256": "<digest>"},
+    "followUp": "Deployment check 17",
+    "decidedAt": "<UTC with milliseconds>", "expiresAt": "<UTC with milliseconds>"
+  },
+  {
+    "kind": "external_links", "coverageId": "access",
+    "planDigest": "<plan.integrity>", "receiptDigest": "<receipt.integrity>",
+    "findingIds": ["A", "B"], "evidence": {"path": "mapping.md", "sha256": "<digest>"}
+  }
+]
+```
+
+```text
+node <skill>/scripts/security-gate.mjs inspect-external --plan <local-plan> --candidate candidate.json --osv-result <osv-result> --decisions <private-json>
+node <skill>/scripts/security-gate.mjs gate --plan <local-plan> --external-audit decision.json --osv-result <osv-result> --decisions <private-json>
+```
+
+Only prelisted outOfScopeIds with out_of_scope status outside requiredCoverageIds qualify. Keep all mandatory units and at least one checked unit. Apply the owner's time and proof rules from step 6 to each scope choice after receipt and before or at adoption. A planned resultDigest cannot substitute for receiptDigest. Check scope_decision_pending, scope_decision_invalid and coverage_record (duplicate, mismatched or unused record). Inspect before requesting adoption. A valid choice leaves a follow-up obligation in followUpUnits. Verify completion separately.
+
+For each candidate preserve findingId or the full findingIds array. Use external_links when the original single reference cannot express the complete set. Include the single ID and match any original findingIds or result_fingerprints array exactly as a set of original IDs. With candidate rows, link every unresolved ID. Never split a unit or guess missing links. Independently verify the mapping against the cited records. Hash checks cannot discover an omission from all supplied evidence. A changed receipt needs fresh records.
 
 ### Inspect before asking the owner
 

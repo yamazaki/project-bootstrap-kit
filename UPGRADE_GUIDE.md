@@ -4,6 +4,12 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.29.0 事後受領の静的範囲と複数指摘
+
+development の通常 state scan・plan で各配布先の security-gate/scripts/security-lib.mjs、security-gate/references/commands.md と docs/SECURITY_ASSURANCE.md を確認し、固有変更を保って apply・再 scan する。state がなければ同じファイルを手動統合する。profile と方針の変更は不要。復旧時は3ファイルと state・baseline を一緒に戻す。
+
+同じ計画と受領票が再現できる場合、元の台帳と明細を保持して非公開の --decisions を追加できる。複数の未解決指摘で単位別の対応が不足すると診断が停止する。原本から判断できない対応は発行元に確認する。対象ファイルや方針が変われば新計画で再照合し、旧判断は引き継がない。事前指定漏れを過去の計画に追記しない。
+
 ## v0.28.0 監査中の照会と任意の練習
 
 development の各配布先で通常の state scan・plan 後、security-gate の scripts/audit-run.mjs、scripts/security-gate.mjs、references/commands.md を固有変更を保ってまとめて apply し再 scan する。state がなければ同じ3ファイルを手動統合する。profile・設定変更は不要。旧版の実行中プロセスには progress を送らない。復旧時は skill・state・baseline を一緒に戻す。

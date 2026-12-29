@@ -366,7 +366,7 @@ function assessCoverage(plan, result, decisions, now, blocked, review) {
   return { ...result.coverage, pending, missingRequired: missing + required.size };
 }
 
-export function evaluate(plan, runs, now = new Date(), decisions = [], receipt) {
+export function evaluate(plan, runs, now = new Date(), decisions = runs.decisions ?? [], receipt) {
   validatePlan(plan, undefined, now);
   const report = assessEvidence(plan, runs, now, decisions, receipt);
   const code = ["accepted", "pending_validation"].includes(report.cloudflareStatus) ? runs.cloudflare : null;
@@ -426,7 +426,7 @@ function validFindingDecision(plan, result, owner, expiresAt, now) {
 // Historical evidence uses its own plan and the same evaluation time.
 function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = false) {
   const blocked = [], review = [];
-  const externalAudit = runs.externalAudit !== undefined ? assessExternalAudit(plan, runs.externalAudit, now) : null;
+  const externalAudit = runs.externalAudit !== undefined ? assessExternalAudit(plan, runs.externalAudit, now, false, decisions) : null;
   if (externalAudit) {
     if (runs.cloudflare !== undefined || receipt !== undefined) blocked.push("external: conflicting_code_evidence");
     blocked.push(...externalAudit.reasons.map(reason => "external: " + reason));
@@ -482,7 +482,7 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
       if (finding.verdict === "rejected") continue;
       if (["high", "critical"].includes(finding.severity) || finding.verdict === "needs_validation") blocked.push(`${id}: ${redactFindings ? "finding" : finding.id}`);
       else {
-        const accepted = decisions.some((decision) => decision && decision.kind !== "coverage" && decision.provider === id && decision.finding === finding.id && decision.resultDigest === result.integrity && decision.planDigest === plan.integrity && typeof decision.reason === "string" && decision.reason.trim() && typeof decision.mitigation === "string" && decision.mitigation.trim() && validFindingDecision(plan, result, decision.owner, decision.expiresAt, now.getTime()));
+        const accepted = decisions.some((decision) => decision && !["coverage", "external_coverage", "external_links"].includes(decision.kind) && decision.provider === id && decision.finding === finding.id && decision.resultDigest === result.integrity && decision.planDigest === plan.integrity && typeof decision.reason === "string" && decision.reason.trim() && typeof decision.mitigation === "string" && decision.mitigation.trim() && validFindingDecision(plan, result, decision.owner, decision.expiresAt, now.getTime()));
         if (!accepted) review.push(`${id}: ${redactFindings ? "finding" : finding.id}`);
       }
     }
@@ -844,7 +844,7 @@ export function externalIndex(plan, review) {
 export function inspectExternal(plan, candidate, runs, materials, now = new Date()) {
   // Keep the actual gate independent of the hypothetical choice of code evidence.
   const gate = includeExternal(evaluate(plan, runs, now, runs.decisions, runs.receipt), plan, materials, now);
-  const audit = assessExternalAudit(plan, candidate, now, true);
+  const audit = assessExternalAudit(plan, candidate, now, true, runs.decisions);
   const other = gate.blocked.filter(reason => reason !== "cloudflare: not_run");
   if (runs.cloudflare !== undefined || runs.receipt !== undefined || runs.externalAudit !== undefined)
     other.push("conflicting_code_evidence");
@@ -854,7 +854,84 @@ export function inspectExternal(plan, candidate, runs, materials, now = new Date
     blockers: [...gate.blocked, ...gate.review, ...audit.reasons.map(reason => "candidate: " + reason)], externalTest: "not_granted", release: "not_granted" };
 }
 
-function assessExternalAudit(plan, decisionFile, now, inspect = false) {
+// Separate private records bind the unchanged ledger to this exact receipt.
+function assessExternalCoverage(plan, item, a, decisions, inspect, proof, current, result, issues) {
+  const required = new Set(plan.policy.requiredCoverageIds);
+  const outside = new Set(plan.policy.outOfScopeIds);
+  const findings = new Map(item.findings.map(f => [f.id, f.resolved]));
+  const pending = new Set(), seen = new Set(), linked = new Set();
+  const scopes = new Map(), links = new Map();
+  for (const record of decisions) {
+    const map = record?.kind === "external_coverage" ? scopes : record?.kind === "external_links" ? links : null;
+    if (!map) continue;
+    if (record.planDigest !== plan.integrity || record.receiptDigest !== item.integrity ||
+        !documented(record.coverageId) || map.has(record.coverageId)) {
+      issues.add("coverage_record");
+      continue;
+    }
+    map.set(record.coverageId, record);
+  }
+  if (!Array.isArray(a.coverage) || !a.coverage.length || !Array.isArray(a.gaps) || a.gaps.length)
+    issues.add("coverage");
+  let checked = 0, followUps = 0, awaiting = 0;
+  for (const row of a.coverage ?? []) {
+    const id = row.coverage_id;
+    if (!documented(id) || seen.has(id)) issues.add("coverage");
+    seen.add(id);
+    if (row.status === "out_of_scope") {
+      const choice = scopes.get(id);
+      scopes.delete(id);
+      if (!outside.has(id) || required.has(id)) issues.add("coverage");
+      else if (!choice) {
+        awaiting++;
+        issues.add("scope_decision_pending");
+      } else if (choice.disposition !== "outside_plan" || choice.boundaryPending !== false ||
+          !current(choice) || !documented(choice.followUp)) issues.add("scope_decision_invalid");
+      else followUps++;
+      continue;
+    }
+    if (row.status === "candidate") {
+      const link = links.get(id);
+      links.delete(id);
+      const ids = link ? link.findingIds : row.findingIds ?? [row.findingId];
+      const exact = values => Array.isArray(values) && values.length === ids.length &&
+        new Set(values).size === ids.length && values.every(value => ids.includes(value));
+      if (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length ||
+          ids.some(key => !findings.has(key)) || (link && !proof(link.evidence)) ||
+          (Object.hasOwn(row, "findingId") && !ids.includes(row.findingId)) ||
+          (Object.hasOwn(row, "findingIds") && !exact(row.findingIds)) ||
+          (Object.hasOwn(row, "result_fingerprints") && !exact(row.result_fingerprints))) {
+        issues.add("coverage");
+        continue;
+      }
+      for (const key of ids) {
+        linked.add(key);
+        if (!findings.get(key)) {
+          if (inspect) pending.add(key);
+          else issues.add("coverage");
+        }
+      }
+    } else if (row.status !== "covered") {
+      issues.add("coverage");
+      continue;
+    }
+    checked++;
+    required.delete(id);
+  }
+  if (scopes.size || links.size) issues.add("coverage_record");
+  if (!checked) issues.add("coverage");
+  if (required.size) issues.add("required_coverage");
+  if (linked.size && item.findings.some(f => !f.resolved && !linked.has(f.id))) issues.add("coverage");
+  if (pending.size) {
+    result.pendingCoverageFindingIds = [...pending];
+    issues.add("pending_validation_coverage");
+  }
+  result.units = seen.size;
+  result.pendingScopeDecisions = awaiting;
+  result.followUpUnits = followUps;
+}
+
+function assessExternalAudit(plan, decisionFile, now, inspect, decisions = []) {
   const issues = new Set();
   const result = { state: "BLOCKED", reasons: [] };
   const file = name => safePath(plan.outputRoot, name);
@@ -880,14 +957,17 @@ function assessExternalAudit(plan, decisionFile, now, inspect = false) {
     result.binding = item.binding;
     result.reported = item.reported;
     result.unresolved = item.unresolved;
-    const expires = Date.parse(decision.expiresAt), approved = Date.parse(decision.decidedAt);
     const deadline = Date.parse(item.completedAt) + plan.policy.baselineMaxAgeHours * 3600000;
     const pending = inspect && Object.keys(decision).every(k => ["report", "receipt", "review", "runtime"].includes(k));
     if (inspect) result.ownerDecision = pending ? "pending" : "submitted";
-    if (!pending && (decision.decision !== "accept_code_audit" || decision.receiptDigest !== item.integrity ||
-        decision.owner !== plan.policy.owner || !documented(decision.reason) || !proof(decision.confirmation) ||
-        ![decision.decidedAt, decision.expiresAt].every(t => typeof t === "string" && Number.isFinite(Date.parse(t)) && new Date(t).toISOString() === t) ||
-        !(received.getTime() <= approved && approved <= now.getTime() && now.getTime() < expires && expires <= deadline))) {
+    const current = row => {
+      const approved = Date.parse(row.decidedAt), expires = Date.parse(row.expiresAt);
+      return row.owner === plan.policy.owner && documented(row.reason) && proof(row.confirmation) &&
+        [row.decidedAt, row.expiresAt].every(t => typeof t === "string" && Number.isFinite(Date.parse(t)) && new Date(t).toISOString() === t) &&
+        received.getTime() <= approved && (pending || approved <= Date.parse(decision.decidedAt)) &&
+        approved <= now.getTime() && now.getTime() < expires && expires <= deadline;
+    };
+    if (!pending && (decision.decision !== "accept_code_audit" || decision.receiptDigest !== item.integrity || !current(decision))) {
       issues.add("owner_decision");
     }
     if (!(now.getTime() < deadline)) issues.add("freshness");
@@ -927,25 +1007,7 @@ function assessExternalAudit(plan, decisionFile, now, inspect = false) {
     if (!Number.isSafeInteger(a.agentInvocations) || a.agentInvocations < 1 ||
         a.agentInvocations > plan.policy.maxAgentInvocations ||
         !nonnegative(a.additionalCostYen) || a.additionalCostYen > plan.policy.maxAdditionalCostYen) issues.add("usage");
-    const covered = new Set();
-    if (!Array.isArray(a.coverage) || !a.coverage.length ||
-        !Array.isArray(a.gaps) || a.gaps.length) issues.add("coverage");
-    const pendingCoverage = new Set();
-    for (const row of a.coverage ?? []) {
-      const pending = inspect && row.status === "candidate" && result.unresolvedIds.includes(row.findingId);
-      if (pending) pendingCoverage.add(row.findingId);
-      const linked = row.status === "candidate" && documented(row.findingId) &&
-        item.findings.some(f => f.id === row.findingId && f.resolved);
-      if (!documented(row.coverage_id) || (row.status !== "covered" && !linked && !pending) ||
-          covered.has(row.coverage_id)) issues.add("coverage");
-      covered.add(row.coverage_id);
-    }
-    if (pendingCoverage.size) {
-      result.pendingCoverageFindingIds = [...pendingCoverage];
-      issues.add("pending_validation_coverage");
-    }
-    result.units = covered.size;
-    if (plan.policy.requiredCoverageIds?.some(id => !covered.has(id))) issues.add("required_coverage");
+    assessExternalCoverage(plan, item, a, decisions, inspect, proof, current, result, issues);
     if (!Array.isArray(a.findingIds) || digest([...a.findingIds].sort()) !== digest(item.findings.map(f => f.id).sort()) ||
         !Array.isArray(review.findings) || review.findings.some(row => row.needsValidation !== false ||
           !["fixed", "dismissed"].includes(row.disposition) || !proof(row.verificationEvidence))) issues.add("findings");
@@ -978,6 +1040,7 @@ function assessExternalAudit(plan, decisionFile, now, inspect = false) {
     result.state = "diagnostic";
     result.actions = result.reasons.map(reason => {
       if (reason === "usage") return { owner: "auditor", action: "locate_original_duration_calls_and_cost", reason };
+      if (reason.startsWith("scope_decision_")) return { owner: "owner", action: "review_static_scope_and_follow_up", reason };
       if (reason === "owner_decision") return { owner: "owner", action: "check_current_confirmation_and_expiry", reason };
       return { owner: "receiver", action: "check_original_and_review", reason };
     });
