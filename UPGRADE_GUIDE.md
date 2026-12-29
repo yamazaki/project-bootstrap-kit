@@ -4,6 +4,12 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.27.1 監査対象の経路確認
+
+development の各配布先で通常の state scan・plan 後、security-gate の scripts/security-lib.mjs と references/commands.md を固有変更を保って apply し再 scan する。state がない場合は同じ2ファイルを手動統合する。profile・設定変更は不要。復旧時は skill・state・baseline を一緒に戻す。
+
+v0.13.0〜v0.27.0 の部分指定で途中のリンクを否定できない場合は、原本を保存し、承認した安定した作業領域で更新後に再計画・再照合する。範囲や明細に差がある場合、または当時の範囲を確認できない場合は再監査する。全体指定の結果は本件だけで無効にしない。
+
 ## v0.27.0 外部監査の採用前診断
 
 development の各 surface で通常の state scan と plan を確認し、security-gate と SECURITY_ASSURANCE.md を固有変更を残して apply し再 scan する。state がない場合は同じ範囲を手動統合する。profile・設定の変更は不要。復旧は skill・文書・state・baseline をまとめて戻す。

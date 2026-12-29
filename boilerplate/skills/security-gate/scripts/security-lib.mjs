@@ -129,7 +129,15 @@ export function snapshot(target, scopes) {
       entries.push({ path: rel, mode: st.mode & 0o777, hash: digest(readFile(file, 64 * 1024 * 1024)) });
     }
   }
-  for (const scope of scopes) { if (scope !== ".") relative(scope); visit(scope === "." ? "" : scope); }
+  try {
+    // Plans bind the canonical root. Check every starting path before walking any scope.
+    if (fs.realpathSync(target) !== target || !fs.lstatSync(target).isDirectory()) fail("Source root changed.");
+    for (const scope of scopes) if (scope !== ".") safePath(target, scope);
+    for (const scope of scopes) visit(scope === "." ? "" : scope);
+  } catch (error) {
+    if (error instanceof WorkflowError) throw error;
+    fail("Cannot verify source scope. Check path availability and permissions.");
+  }
   const unique = [...new Map(entries.map((entry) => [entry.path, entry])).values()].sort((a, b) => a.path < b.path ? -1 : 1);
   if (!unique.length) fail("Empty source scope is not an audit.");
   return { entries: unique, fingerprint: digest(unique) };
@@ -236,7 +244,6 @@ export function createPlan({ target, surface, trigger, scopes = ["."], outputRoo
   if (!TRIGGERS.includes(trigger) || !["offline", "online"].includes(network)) fail("Invalid trigger or network mode.");
   skillRoots(target, surface);
   const policy = loadPolicy(target);
-  if (request) for (const scope of scopes) if (scope !== ".") safePath(target, scope);
   const source = snapshot(target, scopes);
   const locks = Object.fromEntries(Object.keys(ROLES).map((id) => [id, providerLock(target, surface, id)]));
   const dependencies = inputs ?? source.entries.filter((entry) => INPUTS.has(path.basename(entry.path))).map((entry) => entry.path);

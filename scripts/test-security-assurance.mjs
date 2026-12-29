@@ -105,6 +105,45 @@ function runFixture(f, plan, request = preflight(plan)) {
 }
 const gateCli = path.join(kit, "boilerplate/skills/security-gate/scripts/security-gate.mjs");
 try {
+  await test("scope checks precede enumeration and reads at plan and revalidation", f => {
+    const file = put(f.target, "src/nested/item", "fixture");
+    const full = snapshot(f.target, ["."]);
+    const entries = full.entries.filter(e => e.path === "src/nested/item");
+    assert.deepEqual(entries, [{ path: "src/nested/item", mode: fs.statSync(file).mode & 0o777, hash: digest("fixture") }]);
+    for (const scopes of [["."], ["src/nested"], ["src/nested/item"]]) {
+      const expected = scopes[0] === "." ? full.entries : entries;
+      for (const surface of ["codex", "claude", "both", "rovo"]) {
+        const make = () => f.make({ surface, scopes });
+        const plan = make();
+        assert.deepEqual(plan.sourceEntries, expected);
+        assert.equal(validatePlan(plan).sourceFingerprint, digest(expected));
+        const { lstatSync, openSync, readdirSync } = fs;
+        const parent = path.join(f.target, "src");
+        const accesses = [];
+        try {
+          for (const method of ["openSync", "readdirSync"]) {
+            const original = fs[method];
+            fs[method] = (name, ...args) => {
+              if (name === parent || name.startsWith(parent + path.sep)) accesses.push(method);
+              return original(name, ...args);
+            };
+          }
+          for (const unknown of [false, true]) {
+            fs.lstatSync = (name, ...args) => {
+              if (name !== parent) return lstatSync(name, ...args);
+              if (unknown) throw new Error("private fixture path");
+              return { isSymbolicLink: () => true };
+            };
+            for (const run of [make, () => validatePlan(plan, plan.integrity)]) {
+              assert.throws(run, e => (unknown ? /Cannot verify source scope/u : /symlink/iu).test(e.message) &&
+                !e.message.includes("private fixture path") && !e.message.includes(parent));
+              assert.deepEqual(accesses, []);
+            }
+          }
+        } finally { Object.assign(fs, { lstatSync, openSync, readdirSync }); }
+      }
+    }
+  });
   await test("retroactive gate: verified evidence satisfies code only, all independent blockers survive", async f => {
     const policy = "docs/SECURITY_ASSURANCE.json";
     put(f.target, policy, { ...f.make().policy, requiredCoverageIds: ["boundary"] });
