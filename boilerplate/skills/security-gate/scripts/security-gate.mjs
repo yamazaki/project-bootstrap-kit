@@ -31,11 +31,11 @@ export async function main(argv) {
     reuse: ["plan", "approve-plan", "previous-plan", "result"],
     "external-index": ["plan", "review"],
     "review-external": ["plan", "report", "review", "accept-digest"],
-    "inspect-external": ["plan", "candidate", "external-material", "osv-result", "decisions"],
+    "inspect-external": ["previous-plan", "previous-receipt", "plan", "candidate", "external-material", "osv-result", "decisions"],
     "inspect-static": ["plan", "static-base", "supplement", "decisions", "budget"],
     "start-followup": ["plan", "approve-plan", "static-base", "budget", "directory", "decisions"],
-    gate: ["plan", "static-base", "supplement", "external-material", ...evidenceKeys],
-    diagnose: ["plan", "previous-plan", ...evidenceKeys, ...evidenceKeys.map(key => "previous-" + key)],
+    gate: ["previous-plan", "previous-receipt", "plan", "static-base", "supplement", "external-material", ...evidenceKeys],
+    diagnose: ["previous-receipt", "plan", "previous-plan", ...evidenceKeys, ...evidenceKeys.map(key => "previous-" + key)],
   };
   if (!options[command]) fail("Unknown security command; use --help.");
   const allowed = new Set(["start-followup", "inspect-static", "inspect-external", "readiness", "diagnose", "audit-stats", "rehearse-audit", "start-audit", "check-cloudflare"].includes(command) ? options[command] : [...options[command], "save"]);
@@ -101,6 +101,10 @@ export async function main(argv) {
         return { externalAudit: args[prefix + "external-audit"], cloudflare: read("cloudflare-result"), osv, decisions: read("decisions"), receipt: read("cloudflare-receipt") };
       }
       const current = evidence("");
+      if (args["previous-receipt"]) {
+        if (!args["previous-plan"] || !(current.externalAudit || args.candidate)) fail("Supply the original plan and current external audit or candidate.");
+        current.origin = { plan: json(path.resolve(args["previous-plan"])), receipt: args["previous-receipt"] };
+      } else if (args["previous-plan"] && command !== "diagnose") fail("Supply --previous-receipt.");
       if (args.supplement && !args["static-base"]) fail("Supply --static-base.");
       if (args["static-base"]) Object.assign(current, { staticBase: args["static-base"], supplement: args.supplement });
       if (command === "inspect-external" && !args.candidate) fail("Supply --candidate.");

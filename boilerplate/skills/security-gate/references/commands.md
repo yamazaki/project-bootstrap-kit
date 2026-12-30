@@ -529,3 +529,22 @@ Use one private output root for the chain. Preserve each immutable plan, ticket,
 ```
 
 Use this updated --static-base for every operation. Reconcile the complete history with independent parent logs, especially when moving storage. Inspect again, obtain a new authorization bound to the new head and review all findingIds including prior new findings. Earlier approvals cannot clear past overruns. A local follow-up-<previous>.json reserves one successor. Keep it even after interruption. Never delete it to retry. An incomplete or unaccounted round requires reconciliation and a new full baseline if continuity cannot be established. A final decision covers only the reviewed candidate.
+
+## Refresh OSV after independent follow-up (v0.30+ external material)
+
+Use the **first** plan and accepted receipt that match the independent records, even on the tenth refresh. Only the receiver needs to perform the comparison. Preserve the private archive, including the original report, final review, proofs and build records. Verify the delivery channel, reviewer independence and original hashes against trusted records. Hashes cannot authenticate a person or detect wholesale replacement of an archive.
+
+1. Freeze the same project, commit, modes, outputs, build conditions, affected paths, tools, scope, policy and dependency inputs. Check that deployment and impact assumptions outside the tree still hold. Stop on uncertainty. Keep the original private root accessible. For a new private root copy the unchanged report, review and proofs with identical relative paths. Use new names for new receipts and decisions.
+2. Recreate the plan with the original options and a current DB. Review and authorize the plan and run OSV again as above. Run review-external twice as above on the unchanged report and final review, checking the new binding before acceptance. Keep the new receipt in the current root. Reference it in the current candidate. Do not edit deltaDigest, verification, regression or timestamps.
+3. Use the same pair of options below. The plan arguments are file paths. The previous receipt is relative to the **original** output root. Candidate and decision names are relative to the current root. Omit --decisions when there are no separate records.
+
+```text
+node <skill>/scripts/security-gate.mjs inspect-external --plan new.json --previous-plan first.json --previous-receipt first-receipt.json --candidate candidate.json --osv-result scan.json
+node <skill>/scripts/security-gate.mjs diagnose --plan new.json --previous-plan first.json --previous-receipt first-receipt.json --external-audit decision.json --osv-result scan.json --decisions choices.json
+node <skill>/scripts/security-gate.mjs gate --plan new.json --previous-plan first.json --previous-receipt first-receipt.json --external-audit decision.json --osv-result scan.json --decisions choices.json --save gate.json
+```
+
+4. After inspection obtain current owner decisions for each exclusion and formal acceptance. Bind them to the new receipt as above. The owner must review today's exclusions, follow-up obligations and scan findings even if the code is identical. Rebind runtime justifications to the new receipt. Preserve unresolved findings and all remaining tests. No test or publication authority follows.
+5. Read candidate.followUp or current.followUp together with reasons and gate blockers. refresh_osv requires a current complete scan, owner_decision requires personal confirmation, delta_review requires checking the original pair and affected changes, full_review requires reviewing the whole baseline. For review_dependency_impact_on_code assess reachability and reopen code review where affected or uncertain. The gate records externalAudit.reconciliation automatically. codeDigest stays stable while the reconciliation integrity includes the current plan, receipt, scan and decisions. A comparison alone cannot satisfy the gate.
+
+Both plans need detailed inventories. Changes to the kit inside the target count as code changes. Review those changes once before starting a new series. To check a frozen v0.30 tree use a separately reviewed current CLI outside that tree with the original target and unchanged provider pins. An unverified evaluator change, unavailable archive or different policy requires reassessment. The original baseline deadline still applies.

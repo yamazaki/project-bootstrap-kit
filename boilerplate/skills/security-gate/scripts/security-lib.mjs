@@ -444,7 +444,7 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
     if (runs.cloudflare !== undefined || receipt !== undefined || runs.externalAudit !== undefined) blocked.push("static: conflicting_code_evidence");
     blocked.push(...staticAudit.reasons.map(reason => "static: " + reason));
   }
-  const externalAudit = runs.externalAudit !== undefined ? assessExternalAudit(plan, runs.externalAudit, now, false, decisions) : null;
+  const externalAudit = runs.externalAudit !== undefined ? assessExternalAudit(plan, runs.externalAudit, now, false, decisions, runs) : null;
   if (externalAudit) {
     if (runs.cloudflare !== undefined || receipt !== undefined) blocked.push("external: conflicting_code_evidence");
     blocked.push(...externalAudit.reasons.map(reason => "external: " + reason));
@@ -470,6 +470,9 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
     if (!result) { blocked.push(`${id}: not_run`); continue; }
     try { checkSeal(result); } catch { blocked.push(`${id}: invalid result`); continue; }
     if (result.kind !== "security-result" || result.schemaVersion !== 1 || result.provider !== id || result.planDigest !== plan.integrity || result.sourceFingerprint !== plan.sourceFingerprint || result.state !== "complete") { blocked.push(`${id}: incomplete or mismatched result`); continue; }
+    if (id === "osv" && runs.origin && (result.reusedFromPlan ||
+        (plan.network === "offline" && plan.inputs.length && (!plan.database || plan.database.acquiredAt !== result.databaseAt))))
+      blocked.push("osv: new scan required");
     const maxAge = id === "osv" ? plan.policy.dependencyMaxAgeHours : plan.policy.baselineMaxAgeHours;
     if (elapsedHours(result.completedAt, now) > maxAge || (id === "osv" && elapsedHours(result.databaseAt, now) > maxAge)) blocked.push(`${id}: stale evidence`);
     if (!Array.isArray(result.findings) || !result.evidence?.length) { blocked.push(`${id}: missing evidence`); continue; }
@@ -506,6 +509,7 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
     }
     if (result.coverageGaps?.length) blocked.push(`${id}: incomplete coverage`);
   }
+  if (externalAudit) checkScanAction(externalAudit, blocked);
   if (!plan.policy.owner?.trim()) review.push("Configure and review the project security owner.");
   return { schemaVersion: 1, ...(externalAudit ? { externalAudit } : {}), ...(staticAudit ? { staticAudit } : {}), cloudflareStatus, coverage, state: blocked.length ? "BLOCKED" : review.length ? "REVIEW_REQUIRED" : "READY", blocked, review, planDigest: plan.integrity, note: "Evidence validation is not proof of the reviewer identity, absence of vulnerabilities, or approval to publish." };
 }
@@ -601,7 +605,7 @@ function reasonCounts(messages) {
 
 function evidenceSummary(plan, evidence, now) {
   const { cloudflare, osv, decisions = [], receipt } = evidence;
-  const report = assessEvidence(plan, { cloudflare, osv, externalAudit: evidence.externalAudit }, now, decisions, receipt, true);
+  const report = assessEvidence(plan, { cloudflare, osv, externalAudit: evidence.externalAudit, origin: evidence.origin }, now, decisions, receipt, true);
   const { baselineMaxAgeHours, dependencyMaxAgeHours } = plan.policy;
   function freshness(result, provider, field, hours) {
     if (!result) return "unknown";
@@ -620,7 +624,7 @@ function evidenceSummary(plan, evidence, now) {
     [...report.blocked, ...report.review].some(reason => reason.startsWith(id + ":")) ||
     (id === "cloudflare" ? code !== "fresh" : [scan, database].some(value => !["fresh", "not_applicable"].includes(value))));
   return {
-    ...(report.externalAudit ? { externalAudit: report.externalAudit.state } : {}), code, scan, database, recheck, blocked: report.blocked.length, review: report.review.length,
+    ...(report.externalAudit ? { externalAudit: report.externalAudit.state, followUp: report.externalAudit.followUp, reasons: report.externalAudit.reasons } : {}), code, scan, database, recheck, blocked: report.blocked.length, review: report.review.length,
     stopReasons: reasonCounts(report.blocked), reviewReasons: reasonCounts(report.review),
     cloudflareStatus: report.cloudflareStatus,
     pendingExclusions: report.coverage?.pending ?? null, missingRequired: report.coverage?.missingRequired ?? null,
@@ -847,6 +851,10 @@ function externalDelta(plan, review, reportDigest, diff, checkModes = false) {
 
 export function reviewExternal(plan, report, review, acceptDigest, now = new Date()) {
   validatePlan(plan, undefined, now);
+  return reproduceMaterial(plan, report, review, acceptDigest, now);
+}
+
+function reproduceMaterial(plan, report, review, acceptDigest, now) {
   if (!review || typeof review !== "object" || Array.isArray(review) ||
       (review.files != null && !Array.isArray(review.files)) ||
       (review.findings != null && !Array.isArray(review.findings))) fail("Expected a separate local review record.");
@@ -950,7 +958,8 @@ export function externalIndex(plan, review) {
 export function inspectExternal(plan, candidate, runs, materials, now = new Date()) {
   // Keep the actual gate independent of the hypothetical choice of code evidence.
   const gate = includeExternal(evaluate(plan, runs, now, runs.decisions, runs.receipt), plan, materials, now);
-  const audit = assessExternalAudit(plan, candidate, now, true, runs.decisions);
+  const audit = assessExternalAudit(plan, candidate, now, true, runs.decisions, runs);
+  checkScanAction(audit, gate.blocked);
   const other = gate.blocked.filter(reason => reason !== "cloudflare: not_run");
   if (runs.cloudflare !== undefined || runs.receipt !== undefined || runs.externalAudit !== undefined)
     other.push("conflicting_code_evidence");
@@ -1037,7 +1046,56 @@ function assessExternalCoverage(plan, item, a, decisions, inspect, proof, curren
   result.followUpUnits = followUps;
 }
 
-function assessExternalAudit(plan, decisionFile, now, inspect, decisions = []) {
+function checkScanAction(audit, blocked) {
+  if (["complete", "owner_decision"].includes(audit.followUp) && blocked.some(r => r.startsWith("osv:")))
+    audit.followUp = "refresh_osv";
+}
+
+// Only issuance, private storage and dependency database may vary. Keep unknown
+// fields in the comparison. v0.30 predates the deadline marker for planned runs.
+function codeIdentity(plan) {
+  const { integrity, id, createdAt, outputRoot, database, deadlineVersion = 1, ...contract } = plan;
+  return digest({ ...contract, deadlineVersion });
+}
+
+function originalSupplement(plan, origin, decision, review, item, received, file) {
+  const old = origin.plan;
+  if (old.integrity === plan.integrity || !old.sourceEntries || !plan.sourceEntries ||
+      codeIdentity(old) !== codeIdentity(plan) || old.auditRunVersion !== 1 ||
+      !review.assurance?.supplement?.deltaDigest) fail("Different audit context.");
+  const root = old.outputRoot;
+  if (fs.realpathSync(root) !== root || inside(plan.target, root) || inside(root, plan.target) ||
+      (process.platform !== "win32" && (fs.statSync(root).mode & 0o077))) fail("Unsafe original archive.");
+  const priorFile = name => safePath(root, name);
+  const prior = json(priorFile(origin.receipt));
+  checkSeal(prior);
+  const at = new Date(prior.reviewedAt);
+  // Revalidate all source and policy constraints. The old DB is never used for readiness.
+  const source = validateSource(old, undefined, at, false);
+  if (digest(source.entries) !== digest(old.sourceEntries) || !(at <= received) ||
+      prior.material !== "accepted" || prior.reviewDigest !== item.reviewDigest ||
+      !readFile(priorFile(decision.review)).equals(readFile(file(decision.review))) ||
+      prior.integrity !== reproduceMaterial(old, priorFile(decision.report), review, prior.binding, at).integrity)
+    fail("Invalid original receipt.");
+  const { deltaDigest, ...before } = prior.differences.delta;
+  const { deltaDigest: current, ...after } = item.differences.delta;
+  if (!current || !deltaDigest || digest(before) !== digest(after)) fail("Different delta.");
+  // Recompute the old plan-bound digest without editing either independent record.
+  const proof = ref => {
+    const bytes = readFile(priorFile(ref.path));
+    return bytes.length > 0 && digest(bytes) === ref.sha256 && bytes.equals(readFile(file(ref.path)));
+  };
+  const a = review.assurance;
+  for (const key of ["execution", "ledger", "inventory", "provenance", "formatCheck", "coverageCheck", "validation"])
+    if (!proof(a[key])) fail("Changed audit evidence.");
+  for (const finding of review.findings) if (finding.verificationEvidence && !proof(finding.verificationEvidence))
+    fail("Changed finding evidence.");
+  if (!verifiedSupplement(old, review, prior, proof, at, priorFile)) fail("Invalid independent records.");
+  return { codeDigest: digest([codeIdentity(plan), item.reviewDigest, before]), originalReceipt: prior.integrity,
+    completedAt: prior.completedAt, verifiedAt: a.supplement.completedAt };
+}
+
+function assessExternalAudit(plan, decisionFile, now, inspect, decisions = [], runs = {}) {
   const issues = new Set();
   const result = { state: "BLOCKED", reasons: [] };
   const file = name => safePath(plan.outputRoot, name);
@@ -1133,14 +1191,33 @@ function assessExternalAudit(plan, decisionFile, now, inspect, decisions = []) {
       if (!result.runtimeMatched) issues.add("runtime_mapping");
     }
     if (item.differences.delta) {
-      if (verifiedSupplement(plan, review, item, proof, received, file)) {
+      let valid = false;
+      if (runs.origin) {
+        try {
+          const original = originalSupplement(plan, runs.origin, decision, review, item, received, file);
+          result.reconciliation = seal({ ...original, planDigest: plan.integrity, receiptDigest: item.integrity,
+            osvDigest: runs.osv?.integrity ?? null, decisionsDigest: digest([decision, decisions]) });
+          valid = true;
+        } catch { issues.add("original_evidence_mismatch"); }
+      } else valid = verifiedSupplement(plan, review, item, proof, received, file);
+      if (valid) {
         // The reproduced list accounts for every path in these categories.
         for (const reason of ["commit", "changedTracked", "missingTracked", "reduced", "unknown"]) issues.delete(reason);
         result.supplement = true;
       } else issues.add(item.differences.delta.files ? "supplement_required" : "full_review_required");
-    } else if (a.supplement !== undefined) issues.add("unexpected_supplement");
+    } else if (a.supplement !== undefined || runs.origin) issues.add("unexpected_supplement");
   } catch { issues.add("invalid_or_unavailable_evidence"); }
   result.reasons = [...issues];
+  const scan = runs.osv;
+  if (issues.has("freshness") || issues.has("full_review_required") || issues.has("invalid_or_unavailable_evidence"))
+    result.followUp = "full_review";
+  else if (issues.has("supplement_required")) result.followUp = "delta_review";
+  else if ([...issues].some(r => r !== "owner_decision" && !r.startsWith("scope_decision_") &&
+      !["unresolved_finding", "findings", "pending_validation_coverage"].includes(r))) result.followUp = "review_evidence";
+  else if (Array.isArray(scan?.findings) && scan.findings.some(row => row?.verdict !== "rejected")) result.followUp = "review_dependency_impact_on_code";
+  else if (result.ownerDecision === "pending" || [...issues].some(r => r === "owner_decision" || r.startsWith("scope_decision_")))
+    result.followUp = "owner_decision";
+  else result.followUp = issues.size ? "review_evidence" : "complete";
   if (inspect) {
     result.state = "diagnostic";
     result.actions = result.reasons.map(reason => {

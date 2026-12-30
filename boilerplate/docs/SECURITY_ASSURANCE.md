@@ -225,3 +225,7 @@ receive-static で全体を依頼し、external-static の結果を正式受領�
 | review_active_budget / review_elapsed_budget | 実作業または総経過の枠を見直し、必要なら再計画する |
 
 残り5分の計画では15分の追加確認を開始できない。承認待ちの再開時は残作業を見直し、resume の remainingSeconds に終了検査も含む残秒数を指定する。当初見積もりの残りや終了予約より小さい値を申告して期限不足を回避することはできない。再開できなければ未完了記録を保全する。
+
+## 依存DBだけを更新するとき
+
+事後受領の差分補完は security-gate の references/commands.md「Refresh OSV」に従う。最初の計画と受領票を --previous-plan と --previous-receipt で指定する。受領側が原本と提供経路を確認し、新計画で OSV を再実行して新しい受領票を作る。同一性が確認できれば独立担当の再作業は不要。責任者は今回の範囲外判断と正式採用を再確認する。元の期限、未解決事項、実測義務を維持し、実機試験や公開の権限は付与しない。

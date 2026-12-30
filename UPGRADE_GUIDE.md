@@ -4,6 +4,12 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.33.0 事後受領と依存DBの鮮度
+
+development の通常の state scan・plan で両利用面の security-gate/scripts/security-lib.mjs、security-gate.mjs、references/commands.md と docs/SECURITY_ASSURANCE.md の差分を確認し、apply・再 scan する。state がなければ手動統合。profile 更新は不要。復旧時はファイルと state・baseline を一緒に戻し、履歴に追記する。
+
+v0.30.0 以降の初回計画・受領票と証拠原本を保全する。対象内の判定処理まで更新した場合は、その変更を含む独立確認を一度行う。凍結した旧対象は別置きの新版 CLI の互換性を先に確認する。日常の DB 更新では security-gate の `references/commands.md` にある照合手順 に従い、初回の組を指定し、OSV を再実行して新票と今回の本人判断を用意する。
+
 ## v0.32.0 任意の ZenBou 連携
 
 v0.32.0 の clean な kit で実行する。development 専用。未指定なら現在の選択を維持し、導入も端末設定も行わない。新規は通常の init-project.mjs に進捗だけなら `--technology-profile zenbou-bridge`、検査証跡も扱うならさらに `--technology-profile zenbou-assurance` を指定する。

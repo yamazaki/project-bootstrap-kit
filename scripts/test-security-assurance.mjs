@@ -436,7 +436,11 @@ try {
       fixtureGit(f.target, "commit", "-qm", "candidate");
     }
     if (variant !== "added") for (let i = 0; i < 3; i++) put(f.target, "out/" + i, "built " + i);
-    const plan = f.make({ estimate: null });
+    const db = fs.mkdtempSync(path.join(temp, "db-"));
+    put(db, "osv-scalibr/npm/all.zip", "initial");
+    const options = { estimate: null, network: "offline", databaseRoot: db, databaseAt: new Date().toISOString() };
+    const { deadlineVersion, ...legacy } = f.make(options);
+    const plan = variant === "mixed" ? seal(legacy) : f.make(options);
     const osv = evidenceResult(f, plan, "osv");
     const check = () => evaluate(plan, { ...runs, osv });
     const first = prepare(plan);
@@ -466,6 +470,78 @@ try {
     local("candidate", { report: "original", receipt: "receipt", review: "review" });
     const inspect = () => inspectExternal(plan, "candidate", { osv }, []);
     assert.equal(inspect().candidate.supplement, true);
+    // Keep the first receipt and both independent records unchanged across every refresh.
+    const origin = { plan, receipt: "initial" };
+    const refresh = (runtime = false) => {
+      local("initial", json(path.join(f.outputRoot, "receipt")));
+      const archive = name => readFile(path.join(f.outputRoot, name));
+      const unchanged = ["review", "initial", "follow", "tests", "original"].map(archive);
+      let stable;
+      for (const step of ["replan", "reacquire", "update", "move"]) {
+        if (step === "update") put(db, "osv-scalibr/npm/all.zip", "updated");
+        const outputRoot = step === "move" ? fs.mkdtempSync(path.join(temp, "moved-")) : f.outputRoot;
+        if (step === "move") fs.cpSync(f.outputRoot, outputRoot, { recursive: true });
+        const current = f.make({ ...options, outputRoot, ...(step === "replan" ? {} : { databaseAt: new Date().toISOString() }) });
+        const save = (name, value) => put(outputRoot, name, value);
+        const original = path.join(outputRoot, "original"), record = json(path.join(outputRoot, "review"));
+        const receipt = reviewExternal(current, original, record, reviewExternal(current, original, record).binding);
+        save("new-receipt", receipt);
+        const candidate = { ...json(path.join(outputRoot, "candidate")), receipt: "new-receipt" };
+        if (runtime) candidate.runtime.receiptDigest = receipt.integrity;
+        save("pending", candidate);
+        const dir = fs.mkdtempSync(path.join(outputRoot, "scan-"));
+        put(dir, "osv.json", rawOsv(f.target));
+        put(dir, "osv-context.json", { planDigest: current.integrity, network: current.network, inputs: current.inputs,
+          databaseAt: current.database.acquiredAt, databaseFingerprint: current.database.fingerprint,
+          exitCode: 0, toolVersion: f.osv.version, toolDigest: f.osv.assets[0].sha256 });
+        const scan = importOsv(current, dir, current.integrity);
+        const evidence = { osv: scan, origin };
+        const view = inspectExternal(current, "pending", evidence, []);
+        assert.equal(view.candidate.supplement, true, JSON.stringify(view.candidate));
+        assert.equal(view.runtimeOnly, runtime);
+        assert.equal(view.release, "not_granted");
+        assert.equal(view.externalTest, "not_granted");
+        assert.equal(view.candidate.followUp, "owner_decision");
+        stable ??= view.candidate.reconciliation.codeDigest;
+        assert.equal(view.candidate.reconciliation.codeDigest, stable);
+        save("renewed", { ...json(path.join(outputRoot, "decision")), ...candidate,
+          decidedAt: receipt.reviewedAt, receiptDigest: receipt.integrity });
+        const run = { ...evidence, externalAudit: "renewed" };
+        const gate = (changes = {}) => evaluate(current, { ...run, ...changes });
+        assert.equal(gate().state, runtime ? "BLOCKED" : "READY");
+        assert.equal(gate({ origin: undefined }).state, "BLOCKED");
+        assert.equal(gate({ externalAudit: "decision" }).state, "BLOCKED");
+        if (runtime) continue;
+        assert.equal(diagnose(current, plan, run).current.followUp, "complete");
+        assert.equal(gate({ osv: undefined }).externalAudit.followUp, "refresh_osv");
+        for (const changes of [{ coverageGaps: ["missing"] }, { reusedFromPlan: plan.integrity },
+          { databaseAt: "2020-01-01T00:00:00Z" }, { findings: [{ id: "issue", severity: "high" }] }]) {
+          const blocked = gate({ osv: seal({ ...scan, ...changes }) });
+          assert.equal(blocked.state, "BLOCKED");
+          if (changes.findings) assert.equal(blocked.externalAudit.followUp, "review_dependency_impact_on_code");
+        }
+        assert.equal(gate({ origin: { plan: seal({ ...plan, inputs: [] }), receipt: "initial" } }).state, "BLOCKED");
+        const expired = new Date(Date.parse(review.completedAt) + plan.policy.baselineMaxAgeHours * 3600000);
+        assert.equal(evaluate(current, run, expired).externalAudit.followUp, "full_review");
+        if (step === "move") {
+          const cli = spawnSync(process.execPath, [gateCli, "gate", "--plan", save("new-plan", current),
+            "--previous-plan", save("first-plan", plan), "--previous-receipt", "initial", "--external-audit", "renewed",
+            "--osv-result", save("new-scan", scan)], { encoding: "utf8" });
+          assert.equal(cli.status, 0, cli.stderr);
+          assert.equal(JSON.parse(cli.stdout).state, "READY");
+          for (const name of ["follow", "tests", "initial", "build-record"]) {
+            const bytes = archive(name);
+            local(name, "changed");
+            assert.equal(gate().state, "BLOCKED");
+            local(name, bytes);
+          }
+        }
+      }
+      put(db, "osv-scalibr/npm/all.zip", "initial");
+      assert.deepEqual(unchanged, ["review", "initial", "follow", "tests", "original"].map(archive));
+    };
+    if (variant !== "added") refresh();
+
     for (const args of [
       [{ files: delta.files.slice(1) }], [{ files: [...delta.files, delta.files[0]] }],
       [{ files: delta.files.map(r => ({ ...r, after: digest("wrong") })) }],
@@ -489,6 +565,7 @@ try {
         impact: "tenant", basis: "observation", evidence: proof("observation") }] } });
     assert.equal(inspect().runtimeOnly, true);
     assert.equal(inspect().release, "not_granted");
+    if (variant === "mixed") refresh(true);
     fixtureGit(f.target, "rm", "-q", source[0]);
     fixtureGit(f.target, "commit", "-qm", "delete");
     assert.equal(prepare(f.make({ estimate: null })).differences.delta.state, "full_review");
