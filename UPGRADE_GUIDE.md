@@ -4,6 +4,12 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.38.0 事後受領資料の移転と追補
+
+development の state scan・plan で docs/SECURITY_ASSURANCE.md と各利用面の security-gate の SKILL.md、references/commands.md、scripts/security-gate.mjs、scripts/security-lib.mjs を確認し、まとめて apply・再 scan する。旧版からの途中の追加ファイルも含める。state がなければ固有差分を保ち手動統合する。profile 追加不要。復旧は原本・追補を保全し、配布物・state・baseline を同時に戻す。
+
+監査済みの固定候補は更新せず、別に取得し検証した v0.38.0 の boilerplate/skills/security-gate/scripts/security-gate.mjs を外から実行する。元の target と方針・ツールを維持し、commands.md の Refresh OSV に従い再計画・再受領後に --external-refresh を指定する。旧版で追補を読み替えない。原本や来歴を確認できない場合は再監査する。
+
 ## v0.37.0 同一候補への運用証跡追加
 
 development の通常の state scan・plan で docs/SECURITY_ASSURANCE.md と利用面ごとの security-gate の SKILL.md、references/commands.md、scripts の security-lib.mjs、audit-run.mjs、external-followup.mjs を確認し、一緒に apply・再 scan する。旧版からは途中の追加モジュールも含める。state がない場合は固有変更を残し手動統合する。profile 追加不要。復旧は配布物、state、baseline を同時に戻し、監査原本・台帳・予約を保全する。旧版で新証跡を再解釈しない。

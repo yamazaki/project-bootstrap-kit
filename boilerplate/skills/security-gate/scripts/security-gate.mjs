@@ -42,13 +42,13 @@ export async function main(argv) {
     reuse: ["plan", "approve-plan", "previous-plan", "result"],
     "external-index": ["plan", "review"],
     "review-external": ["plan", "report", "review", "accept-digest"],
-    "inspect-external": ["previous-plan", "previous-receipt", "plan", "candidate", "external-material", "osv-result", "decisions"],
+    "inspect-external": ["previous-plan", "previous-receipt", "external-refresh", "plan", "candidate", "external-material", "osv-result", "decisions"],
     "relocate-static": ["plan", "approve-plan", "static-base", "archive-root", "request", "result-digest",
       "run-digest", "history-head", "previous-move", "owner", "reason", "confirm", "decisions"],
     "inspect-static": ["plan", "static-base", "supplement", "decisions", "budget"],
     "start-followup": ["plan", "approve-plan", "static-base", "budget", "directory", "decisions"],
-    gate: ["previous-plan", "previous-receipt", "plan", "static-base", "supplement", "external-material", ...evidenceKeys],
-    diagnose: ["previous-receipt", "plan", "previous-plan", ...evidenceKeys, ...evidenceKeys.map(key => "previous-" + key)],
+    gate: ["previous-plan", "previous-receipt", "external-refresh", "plan", "static-base", "supplement", "external-material", ...evidenceKeys],
+    diagnose: ["previous-receipt", "external-refresh", "plan", "previous-plan", ...evidenceKeys, ...evidenceKeys.map(key => "previous-" + key)],
   };
   if (!options[command]) fail("Unknown security command; use --help.");
   const allowed = new Set([...Object.keys(delegated), "relocate-static", "start-followup", "inspect-static", "inspect-external", "readiness", "diagnose", "audit-stats", "rehearse-audit", "start-audit", "check-cloudflare"].includes(command) ? options[command] : [...options[command], "save"]);
@@ -124,9 +124,10 @@ export async function main(argv) {
         return { externalAudit: args[prefix + "external-audit"], cloudflare: read("cloudflare-result"), osv, decisions: read("decisions"), receipt: read("cloudflare-receipt") };
       }
       const current = evidence("");
+      if (args["external-refresh"] && !args["previous-receipt"]) fail("Supply --previous-receipt.");
       if (args["previous-receipt"]) {
         if (!args["previous-plan"] || !(current.externalAudit || args.candidate)) fail("Supply the original plan and current external audit or candidate.");
-        current.origin = { plan: json(path.resolve(args["previous-plan"])), receipt: args["previous-receipt"] };
+        current.origin = { plan: json(path.resolve(args["previous-plan"])), receipt: args["previous-receipt"], refresh: args["external-refresh"] };
       } else if (args["previous-plan"] && command !== "diagnose") fail("Supply --previous-receipt.");
       if (args.supplement && !args["static-base"]) fail("Supply --static-base.");
       if (args["static-base"]) Object.assign(current, { staticBase: args["static-base"], supplement: args.supplement });

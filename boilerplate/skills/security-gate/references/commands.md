@@ -562,7 +562,7 @@ Use this updated --static-base for every operation. Reconcile the complete histo
 
 ### Relocate accepted static evidence
 
-Use this receiver procedure **after** a move, including a backup restore or computer replacement. No pre-move export, old directory, symlink, resealing or reimport is needed. It applies to planned full audits (v0.29.0 originals included). The retrospective Refresh OSV route below still needs its initial root.
+Use this receiver procedure **after** a move, including a backup restore or computer replacement. No pre-move export, old directory, symlink, resealing or reimport is needed. It applies to planned full audits (v0.29.0 originals included). For retrospective material use Refresh OSV below.
 
 1. Stop writers and retire all other writable copies. The authorized owner must check the custody, identities, original request, accepted result integrity, separately delivered parent runDigest, approvals, all runs, outstanding reservations and latest move against independent records. Reconcile backups and rule out concurrent branches. If any of these checks are uncertain, stop. A hash cannot prove authority or expose an entirely missing later copy.
 2. Set A to the **current absolute equivalent of the old receiver outputRoot**, preserving the original relative layout. For example, if the result names /old/private/audit-7/REPORT.md and outputRoot was /old/private, use A=/new/private with audit-7/REPORT.md underneath. Do not point at audit-7. Use canonical private directories (0700, restrictive ACLs), outside and separate from the candidate. Keep one dedicated writable P per audit chain, with no symlinks. Use separate project directories under central storage. A may be read-only. Copy the unchanged issued request to P/request.json and keep the old plan and result in P as in step 2 above.
@@ -676,9 +676,9 @@ Success returns receipt_verified with requestDigest (Q), runDigest (R), receiptD
 
 Use the **first** plan and accepted receipt that match the independent records, even on the tenth refresh. Only the receiver needs to perform the comparison. Preserve the private archive, including the original report, final review, proofs and build records. Verify the delivery channel, reviewer independence and original hashes against trusted records. Hashes cannot authenticate a person or detect wholesale replacement of an archive.
 
-1. Freeze the same project, commit, modes, outputs, build conditions, affected paths, tools, scope, policy and dependency inputs. Check that deployment and impact assumptions outside the tree still hold. Stop on uncertainty. Keep the original private root accessible. For a new private root copy the unchanged report, review and proofs with identical relative paths. Use new names for new receipts and decisions.
+1. Freeze the same project, commit, modes, outputs, build conditions, affected paths, tools, scope, policy and dependency inputs. Check that deployment and impact assumptions outside the tree still hold. Stop on uncertainty. Keep the original private root accessible or use the approved relocation below. For a new private root copy the unchanged report, review and proofs with identical relative paths. Use new names for new receipts and decisions.
 2. Recreate the plan with the original options and a current DB. Review and authorize the plan and run OSV again as above. Run review-external twice as above on the unchanged report and final review, checking the new binding before acceptance. Keep the new receipt in the current root. Reference it in the current candidate. Do not edit deltaDigest, verification, regression or timestamps.
-3. Use the same pair of options below. The plan arguments are file paths. The previous receipt is relative to the **original** output root. Candidate and decision names are relative to the current root. Omit --decisions when there are no separate records.
+3. Use the same pair of options below. The plan arguments are file paths. The previous receipt is relative to the original output root or approved archiveRoot. Candidate and decision names are relative to the current root. Omit --decisions when there are no separate records.
 
 ```text
 node <skill>/scripts/security-gate.mjs inspect-external --plan new.json --previous-plan first.json --previous-receipt first-receipt.json --candidate candidate.json --osv-result scan.json
@@ -690,6 +690,42 @@ node <skill>/scripts/security-gate.mjs gate --plan new.json --previous-plan firs
 5. Read candidate.followUp or current.followUp together with reasons and gate blockers. refresh_osv requires a current complete scan, owner_decision requires personal confirmation, delta_review requires checking the original pair and affected changes, full_review requires reviewing the whole baseline. For review_dependency_impact_on_code assess reachability and reopen code review where affected or uncertain. The gate records externalAudit.reconciliation automatically. codeDigest stays stable while the reconciliation integrity includes the current plan, receipt, scan and decisions. A comparison alone cannot satisfy the gate.
 
 Both plans need detailed inventories. Changes to the kit inside the target count as code changes. Review those changes once before starting a new series. To check a frozen v0.30 tree use a separately reviewed current CLI outside that tree with the original target and unchanged provider pins. An unverified evaluator change, unavailable archive or different policy requires reassessment. The original baseline deadline still applies.
+
+### Relocated retrospective material and reviewed gaps (v0.38+ receiver)
+
+For an accepted external-material-v1 without auditRole or request, keep the frozen target unchanged. Run the reviewed new CLI from outside it. Complete steps 1–3 above using a private copy even if the first root is gone. No prior migration ticket is needed. First inspect without --external-refresh to obtain candidate.unverifiedRows (zero-based index and rowDigest). A missing archive will still block this preview. Never use a guessed location or edit a receipt.
+
+Have the receiver compare the exact first plan and receipt digests to trusted delivery records. Check the custody history, every original file and the meaning of each row with the owner. Store a new private refresh.json under the current output root, for example (replace all placeholders):
+
+```json
+{
+  "kind": "external-refresh-v1",
+  "previousPlan": "<first plan integrity>", "originalReceipt": "<first receipt integrity>",
+  "planDigest": "<new plan integrity>", "receiptDigest": "<new receipt integrity>",
+  "archiveRoot": "<owner-approved canonical absolute private directory>",
+  "owner": "<policy owner>", "reason": "<custody history and scope checked>",
+  "decidedAt": "<UTC ISO with milliseconds>", "expiresAt": "<UTC ISO within baseline deadline>",
+  "runtimeDigest": "<digest of candidate.runtime>",
+  "rows": [{
+    "index": 0, "rowDigest": "<from preview>", "status": "runtime_duplicate",
+    "findingIds": ["F1"], "reviewer": "<reviewer>", "basis": "<why these refer to the same test>",
+    "impact": "<affected scope>", "impactKnown": true, "noOtherGap": true,
+    "evidence": {"path": "comparison.txt", "sha256": "<file hash>"}
+  }],
+  "confirmation": {"path": "owner.json", "sha256": "<confirmation file hash>"}
+}
+```
+
+Use one row per original unverified string, including repeated text. Use [] for no gaps. For resolved supply verification with the observed result instead of findingIds. For approved_step also supply procedure, authorization (path and sha256) and completed=true. Permission alone cannot clear an unfinished step. Keep independent_gap, uncertain impact, procedure defects and incomplete evidence blocked. Do not infer duplication from IDs or keywords. Omit runtimeDigest only without runtime duplicates.
+
+All proof paths are relative to the current root. Keep first-receipt.json in archiveRoot with the original relative layout. The owner confirms the entire payload after receipt and before formal acceptance. In the separate owner.json record approvedDigest equal to digest(payload without confirmation), then attach its file hash. Use the exported digest function from the new security-lib.mjs for canonical JSON and SHA-256 of raw bytes for files. For example, run from the private directory with LIB set to the absolute library path:
+
+```sh
+node --input-type=module -e 'import fs from "node:fs"; const {digest}=await import(process.env.LIB); const {confirmation,...payload}=JSON.parse(fs.readFileSync("refresh.json")); console.log(digest(payload))'
+node "$CLI" inspect-external --plan new.json --previous-plan first.json --previous-receipt first-receipt.json --candidate candidate.json --osv-result scan.json --decisions choices.json --external-refresh refresh.json
+```
+
+Append the same --external-refresh refresh.json to diagnose and gate above. Renew all scope decisions independently. Confirm the owner record through a trusted channel. Digests cannot establish identity or semantic equivalence. Preserve the refresh, its confirmation and reconciliation.refreshDigest for each round. Only inspection can classify runtime duplicates. Even with rowsVerified, supplement, runtimeMatched and runtimeOnly true, the gate stays BLOCKED for outstanding observations. Obtain separate permission before any test or release.
 
 ## Runtime evidence for unchanged candidates
 

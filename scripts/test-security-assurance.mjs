@@ -436,10 +436,13 @@ try {
     prepare(next, {}, { supplement: { ...supplement, files: [] } });
     assert.equal(evaluate(next, updated).state, "BLOCKED");
   });
-  for (const variant of ["mixed", "added", "generated"]) await test("external delta: " + variant, async f => {
+  for (const scenario of ["mixed", "added", "generated", "retrospective"]) await test("external delta: " + scenario, async f => {
+    const moved = scenario === "retrospective";
+    const variant = moved ? "mixed" : scenario;
+    const outside = moved ? ["isolated", "deployed"] : [];
     const source = Array.from({ length: 16 }, (_, i) => "src/unit" + i + ".js");
     for (const name of source) put(f.target, name, "export default 1");
-    const { prepare, runs, review, findings, local, proof } = await externalFixture(f, ["boundary"], [], false);
+    const { prepare, runs, review, findings, local, proof } = await externalFixture(f, ["boundary"], outside, false);
     if (variant === "mixed") for (const name of source) put(f.target, name, "export default 2");
     if (variant !== "generated") {
       put(f.target, "notes.md", "local record");
@@ -475,12 +478,33 @@ try {
         regression: ref("tests", { ...result, ...regress }), ...changes };
       return prepare(plan, original, { supplement });
     };
-    submit();
-    assert.equal(check().externalAudit.state, "satisfied", JSON.stringify(check().externalAudit));
-    assert.equal(check().state, "READY");
-    local("candidate", { report: "original", receipt: "receipt", review: "review" });
+    if (moved) {
+      assert.equal(plan.auditRole, undefined);
+      assert.equal(plan.requestDigest, undefined);
+      const pending = [...findings, { ...findings[0], id: "fourth" }].map(row =>
+        ({ ...row, resolved: false, needsValidation: true, disposition: undefined }));
+      const ids = pending.map(row => row.id);
+      const unverified = ids.map(id => "observe " + id);
+      submit({}, {}, {}, { unverified, findings: pending });
+      const record = json(path.join(f.outputRoot, "review"));
+      const coverage = [...record.assurance.coverage, ...outside.map(coverage_id => ({ coverage_id, status: "out_of_scope" }))];
+      const initial = prepare(plan, { unverified, findings: pending, exclusions: outside.join(",") },
+        { ...record.assurance, coverage, findingIds: ids });
+      assert.equal(initial.kind, "external-material-v1");
+      assert.equal(initial.priorRequest, "absent");
+      local("initial", initial);
+      local("candidate", { report: "original", receipt: "receipt", review: "review",
+        runtime: { receiptDigest: initial.integrity, items: ids.map(id => ({ id, isolatedRequired: true,
+          impactKnown: true, impact: "API", basis: "needs measurement", evidence: proof(id) })) } });
+    }
     const inspect = () => inspectExternal(plan, "candidate", { osv }, []);
-    assert.equal(inspect().candidate.supplement, true);
+    if (!moved) {
+      submit();
+      assert.equal(check().externalAudit.state, "satisfied", JSON.stringify(check().externalAudit));
+      assert.equal(check().state, "READY");
+      local("candidate", { report: "original", receipt: "receipt", review: "review" });
+      assert.equal(inspect().candidate.supplement, true);
+    }
     // Keep the first receipt and both independent records unchanged across every refresh.
     const origin = { plan, receipt: "initial" };
     const refresh = (runtime = false) => {
@@ -507,6 +531,78 @@ try {
           exitCode: 0, toolVersion: f.osv.version, toolDigest: f.osv.assets[0].sha256 });
         const scan = importOsv(current, dir, current.integrity);
         const evidence = { osv: scan, origin };
+        if (moved) {
+          if (step !== "move") continue;
+          const first = json(path.join(outputRoot, "initial"));
+          const archiveRoot = f.outputRoot + "-relocated";
+          fs.renameSync(f.outputRoot, archiveRoot);
+          assert(!fs.existsSync(plan.outputRoot));
+          const inspect = () => inspectExternal(current, "pending", evidence, []);
+          assert(inspect().candidate.reasons.includes("original_evidence_mismatch"));
+          const binding = { planDigest: current.integrity, receiptDigest: receipt.integrity,
+            owner: current.policy.owner, reason: "reviewed each row", decidedAt: receipt.reviewedAt,
+            expiresAt: new Date(Date.now() + 3600000).toISOString() };
+          evidence.decisions = outside.map(coverageId => ({ ...binding, coverageId, kind: "external_coverage",
+            confirmation: record.assurance.execution, disposition: "outside_plan", boundaryPending: false, followUp: "observe" }));
+          const rows = inspect().candidate.unverifiedRows.map((row, i) => ({ ...row, reviewer: "receiver",
+            basis: "same observation and scope", impact: "API", impactKnown: true, noOtherGap: true,
+            evidence: candidate.runtime.items[i].evidence, findingIds: [candidate.runtime.items[i].id], status: "runtime_duplicate" }));
+          evidence.origin.refresh = "refresh";
+          const approve = (changes = {}) => {
+            const payload = { ...binding, archiveRoot, kind: "external-refresh-v1", previousPlan: plan.integrity,
+              originalReceipt: first.integrity, rows, runtimeDigest: digest(candidate.runtime), ...changes };
+            const confirmation = { path: "approval", sha256: digest(readFile(save("approval", { approvedDigest: digest(payload) }))) };
+            save("refresh", { ...payload, confirmation });
+          };
+          approve();
+          const preview = inspect();
+          assert(preview.runtimeOnly, JSON.stringify(preview.blockers));
+          assert(preview.candidate.supplement && preview.candidate.runtimeMatched && preview.candidate.rowsVerified);
+          assert.equal(preview.gate.state, "BLOCKED");
+          assert.equal(preview.release, "not_granted");
+          assert.equal(preview.externalTest, "not_granted");
+          assert.equal(inspectExternal(current, "pending", { ...evidence, decisions: [] }, []).runtimeOnly, false);
+          const cli = cmd => {
+            const inspecting = cmd === "inspect-external";
+            const proc = spawnSync(process.execPath, [gateCli, cmd, "--plan", save("new-plan", current),
+              "--previous-plan", save("first-plan", plan), "--previous-receipt", "initial", "--external-refresh", "refresh",
+              inspecting ? "--candidate" : "--external-audit", inspecting ? "pending" : "renewed",
+              "--osv-result", save("new-scan", scan), "--decisions", save("choices", evidence.decisions)], { encoding: "utf8" });
+            assert.equal(proc.status, cmd === "gate" ? 2 : 0, proc.stderr);
+            return JSON.parse(proc.stdout);
+          };
+          save("renewed", { ...json(path.join(outputRoot, "decision")), ...candidate, ...binding });
+          assert(cli("inspect-external").runtimeOnly);
+          assert(cli("gate").externalAudit.supplement);
+          assert(!cli("diagnose").current.reasons.includes("original_evidence_mismatch"));
+          for (const changes of [{ originalReceipt: digest("other") }, { receiptDigest: first.integrity },
+            { expiresAt: binding.decidedAt }, { rows: [] }, { rows: rows.map(() => rows[0]) },
+            ...[{ status: "independent_gap" }, { status: "unclassified" }, { impactKnown: false },
+              { evidence: null }, { findingIds: ["other"] }, { rowDigest: digest("other") },
+              { status: "approved_step" }, { status: "resolved" }].map(change => ({ rows: [{ ...rows[0], ...change }, ...rows.slice(1)] }))]) {
+            approve(changes);
+            assert.equal(inspect().runtimeOnly, false);
+          }
+          for (const change of [{ status: "resolved", verification: "checked outcome" },
+            { status: "approved_step", authorization: record.assurance.execution, procedure: "recheck",
+              completed: true, verification: "checked independently" }]) {
+            approve({ rows: [{ ...rows[0], ...change }, ...rows.slice(1)] });
+            assert(inspect().runtimeOnly);
+          }
+          approve();
+          const approved = json(path.join(outputRoot, "refresh"));
+          save("refresh", { ...approved, reason: "changed" });
+          assert.equal(inspect().runtimeOnly, false);
+          save("refresh", approved);
+          save("approval", {});
+          assert.equal(inspect().runtimeOnly, false);
+          approve();
+          fs.renameSync(path.join(archiveRoot, "tests"), path.join(archiveRoot, "missing"));
+          assert.equal(inspect().runtimeOnly, false);
+          put(archiveRoot, "tests", "changed");
+          assert.equal(inspect().runtimeOnly, false);
+          return;
+        }
         const view = inspectExternal(current, "pending", evidence, []);
         assert.equal(view.candidate.supplement, true, JSON.stringify(view.candidate));
         assert.equal(view.runtimeOnly, runtime);
@@ -551,6 +647,7 @@ try {
       put(db, "osv-scalibr/npm/all.zip", "initial");
       assert.deepEqual(unchanged, ["review", "initial", "follow", "tests", "original"].map(archive));
     };
+    if (moved) return refresh(true);
     if (variant !== "added") refresh();
 
     for (const args of [

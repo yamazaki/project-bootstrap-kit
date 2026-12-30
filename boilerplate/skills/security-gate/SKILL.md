@@ -55,3 +55,5 @@ During ordinary work do not suggest installing Mantis. You may explain that an a
 Instructions cannot schedule checks or enforce arbitrary deploy commands. CI protection is a separate integration. Report unavailable capabilities truthfully; do not replace missing independent validation with self-review. Keep raw findings, snippets, credentials and private paths out of public commits and feedback exports.
 
 Before seeking a decision, [inspect external evidence](references/commands.md#inspect-before-asking-the-owner) with inspect-external. Report missing measurements separately from overruns. Keep runtimeOnly advisory and retain all unresolved findings and separate authorization requirements.
+
+For retrospective DB refresh with moved originals or additional evidence, use --external-refresh under [Refresh OSV](references/commands.md#refresh-osv-after-independent-follow-up-v030-external-material). Preserve the frozen target and obtain fresh owner confirmation for each comparison.

@@ -1101,17 +1101,54 @@ function codeIdentity(plan) {
   return digest({ ...contract, deadlineVersion });
 }
 
-function originalSupplement(plan, origin, decision, review, item, received, file) {
+// A trusted receiver must verify the owner's separate confirmation out of band.
+// Never infer a location from a missing directory or classify free text by keywords.
+function externalRefresh(plan, origin, item, file, current) {
+  const record = json(file(origin.refresh));
+  const { confirmation, ...approved } = record;
+  if (record.kind !== "external-refresh-v1" || !current(record) ||
+      record.previousPlan !== origin.plan.integrity || record.planDigest !== plan.integrity ||
+      record.receiptDigest !== item.integrity || !sha256(record.originalReceipt) ||
+      !Array.isArray(record.rows) || json(file(confirmation.path)).approvedDigest !== digest(approved))
+    fail("Invalid refresh approval.");
+  privateArchive(plan, record.archiveRoot);
+  return record;
+}
+
+function reassessRows(refresh, review, decision, proof, result) {
+  const rows = review.unverified;
+  if (!Array.isArray(rows) || rows.length !== refresh.rows.length) return false;
+  const remaining = new Set(rows.keys());
+  for (const row of refresh.rows) {
+    if (!remaining.delete(row.index) || !documented(rows[row.index]) ||
+        row.rowDigest !== digest(rows[row.index]) || !documented(row.reviewer) ||
+        !documented(row.basis) || !documented(row.impact) || row.impactKnown !== true ||
+        row.noOtherGap !== true || !proof(row.evidence)) return false;
+    if (row.status === "runtime_duplicate") {
+      if (!result.runtimeMatched || refresh.runtimeDigest !== digest(decision.runtime) || !Array.isArray(row.findingIds) || !row.findingIds.length ||
+          new Set(row.findingIds).size !== row.findingIds.length ||
+          !row.findingIds.every(id => decision.runtime.items.some(entry => entry.id === id))) return false;
+    } else if (row.status === "resolved") {
+      if (!documented(row.verification)) return false;
+    } else if (row.status === "approved_step") {
+      if (!documented(row.procedure) || !proof(row.authorization) || row.completed !== true ||
+          !documented(row.verification)) return false;
+    } else return false; // independent_gap, unknown or missing
+  }
+  return !remaining.size;
+}
+
+function originalSupplement(plan, origin, decision, review, item, received, file, refresh) {
   const old = origin.plan;
   if (old.integrity === plan.integrity || !old.sourceEntries || !plan.sourceEntries ||
       codeIdentity(old) !== codeIdentity(plan) || old.auditRunVersion !== 1 ||
       !review.assurance?.supplement?.deltaDigest) fail("Different audit context.");
-  const root = old.outputRoot;
-  if (fs.realpathSync(root) !== root || inside(plan.target, root) || inside(root, plan.target) ||
-      (process.platform !== "win32" && (fs.statSync(root).mode & 0o077))) fail("Unsafe original archive.");
+  const root = refresh ? refresh.archiveRoot : old.outputRoot;
+  privateArchive(plan, root);
   const priorFile = name => safePath(root, name);
   const prior = json(priorFile(origin.receipt));
   checkSeal(prior);
+  if (refresh && prior.integrity !== refresh.originalReceipt) fail("Wrong first receipt.");
   const at = new Date(prior.reviewedAt);
   // Revalidate all source and policy constraints. The old DB is never used for readiness.
   const source = validateSource(old, undefined, at, false);
@@ -1195,6 +1232,8 @@ function assessExternalAudit(plan, decisionFile, now, inspect, decisions = [], r
         .filter(key => !proof(a[key]));
       if (result.missingEvidence.length) issues.add("missing_evidence");
       result.delta = item.differences.delta;
+      if (Array.isArray(review.unverified)) result.unverifiedRows = review.unverified.map((value, index) =>
+        ({ index, rowDigest: digest(value) }));
     }
     if (proof(a.validation)) {
       try {
@@ -1237,7 +1276,14 @@ function assessExternalAudit(plan, decisionFile, now, inspect, decisions = [], r
       let valid = false;
       if (runs.origin) {
         try {
-          const original = originalSupplement(plan, runs.origin, decision, review, item, received, file);
+          const refresh = runs.origin.refresh === undefined ? null : externalRefresh(plan, runs.origin, item, file, current);
+          const original = originalSupplement(plan, runs.origin, decision, review, item, received, file, refresh);
+          if (refresh) {
+            original.refreshDigest = digest(refresh);
+            result.rowsVerified = reassessRows(refresh, review, decision, proof, result);
+            if (result.rowsVerified) issues.delete("unverified");
+            else issues.add("refresh_rows");
+          }
           result.reconciliation = seal({ ...original, planDigest: plan.integrity, receiptDigest: item.integrity,
             osvDigest: runs.osv?.integrity ?? null, decisionsDigest: digest([decision, decisions]) });
           valid = true;

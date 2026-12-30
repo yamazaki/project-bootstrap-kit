@@ -50,3 +50,7 @@ v0.36.0 では外部委託の予約前に署名付き qualification を確認す
 ## 同一候補と再試行
 
 commands.md の Runtime evidence for unchanged candidates を参照。通常の no_verifiable_change は維持。明示した runtime のみ別判定し、同じ親計測、外部署名、予約、累積予算、本人判断を利用する。配備対応、観測者本人性、承認原本の真正性は別経路で確認。許可根拠のない旧再送は追認不可。
+
+## 事後受領資料の再照合（v0.38.0）
+
+旧保存先がなく original_evidence_mismatch が出たときは、最初の票と計画、本人が確認した移転先の来歴、相対配置、全証拠を点検する。未確認行は candidate.unverifiedRows で特定し、commands.md の Refresh OSV に沿って本人判断を取得する。新しい対象外判断も別途必要。refresh_rows は各行の根拠・分類と影響範囲を見直す。実測重複は inspect-external 専用で、正式 gate では未解決が残る。各回の追補・本人確認・reconciliation.refreshDigest を保存する。
