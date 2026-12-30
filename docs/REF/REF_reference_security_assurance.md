@@ -15,3 +15,14 @@ tool更新時はpin、取得origin、license、raw JSON / validator互換性を�
 public配布前には更新したexact export manifestから生成したcandidateで自己検証・全公開testを行う。実監査の未確認条件は残riskとして受入記録へ残す。公開操作、tag、release、deployは別承認。
 
 外部静的監査では受領側の plan --audit-role receive-static、preflight、実行側の plan --request を順に使う。各側で readiness を確認し、親の実測と別経路の識別値を保持する。役割を指定しない従来運用と混在させない。操作例は配布する commands.md の Delegating a static audit を参照する。
+
+正式受領後の修正には、受領側で commands.md の Planned static follow-up を使う。inspect-static で修正全件を確認し、gate --static-base と --supplement で同じ資料を再検査する。原本欠落を補完票で埋めない。受領時点の complete・accepted と修正版の staticAudit.state、依存検査を含む全体判定は別々に記録する。
+
+## 正式受領後の追加確認と資源判断
+
+- 旧複製を保存し、修正版側で旧コミットと全明細、履歴を確認する。recover_evidence は完全な履歴の取得や作業領域の整理で再診断できる。invalid_original は旧計画、受領結果、親識別値、旧出力先と missingOrChanged を調べる。原本を作り直さない。復元不能なら全体監査。判定の変更も独立レビューに含める。
+- 旧上限と実測が1800秒・32回と1616秒・28回なら、残りは184秒・4回。実際の小数秒は切り捨て前に差し引く。準備・梱包込みの1680秒は運営上の別指標。総経過上限は親の起動以降に適用する。事前承認待ちを含めない。
+- 追加確認の予算は親の測定開始前に inspect-static --budget で確認する。estimate は予定、limits は実行許可の上限。例示の600秒・8回を案件の既定値にしない。差分46件でも権限境界や依存変更の影響、回帰・検証・報告の分量から見積もる。詳細は配布版 commands.md の Planned static follow-up、Subsequent rounds を参照。
+- 独立性と作業停止の実態は親の外でも確認する。通知未着時は progress の pendingIds と担当側の原記録を照合する。サービス制限の復旧待ちを人間待ちへ置き換えない。課金停止や担当のキャンセルは実行側の責務。端末スリープ、親の喪失、未完了、履歴不整合時は証跡を保全して止める。
+
+開始前の timeWindow は全体なら readiness、追加なら inspect-static --budget の resources で確認する。例として残り300秒・見積900秒なら renew_plan_and_reapprove で開始不可。新計画で差分と承認を結び直す。委託元の期限なら依頼票を更新し直す。旧上限1800秒・実測1616.043秒なら残り183.957秒、共有予算として承認できるのは183秒。待機の前後も絶対期限は固定する。

@@ -4,6 +4,29 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.31.0 正式依頼後の差分補完と監査時間の管理
+
+新規の委託監査では受領側と実行側を揃えて更新する。期限のない旧依頼票は新たに実行する前に再発行する。正式受領済みの旧結果には追記しない。開始前に readiness または inspect-static --budget で timeWindow を確認し、承認待ちからの再開時は残作業の秒数も確認する。
+
+この変更を含むクリーンな kit で development の共通更新を行う。旧計画、発行した依頼票、受領済み結果、別経路の親識別値、原本ディレクトリと旧版 Git 履歴を保全する。v0.29.0 から直接更新できる。再受領や旧 JSON の書き換えは不要。更新前の配布ファイル、state、baseline、適用履歴を一緒に退避する。
+
+```sh
+node scripts/upgrade-project.mjs --target "$PROJECT" --scan --plan-output "$PRIVATE/update.json"
+# UPSTREAM_CHANGED で safe-update が許され、差分を確認したパスごとに実行
+node scripts/upgrade-project.mjs --accept-path-decision "$PRIVATE/update.json" --path "$REVIEWED_PATH" --decision safe-update --reason "$REASON" --confirm
+# 固有変更は別途統合し、全対象の判断を記録してから適用
+node scripts/upgrade-project.mjs --target "$PROJECT" --apply-plan "$PRIVATE/update.json"
+node scripts/upgrade-project.mjs --target "$PROJECT" --scan --plan-output "$PRIVATE/check.json"
+```
+
+各利用面の security-gate 配下の SKILL.md、scripts/security-gate.mjs、scripts/security-lib.mjs、scripts/audit-run.mjs、scripts/providers.mjs、新規 scripts/resource-control.mjs、references/commands.md と共通 docs/SECURITY_ASSURANCE.md を確認する。state 未確立なら既存導入の手順で baseline を確立するか、同じファイルを手動統合する。profile や方針変更は不要。復旧時は配布ファイルと state・baseline を同じ時点へ戻し、履歴に記録する。
+
+更新内容も監査差分に含め、修正・ビルド後にコミットを固定する。受領側で `security-gate/references/commands.md` の「Planned static follow-up」に従い、履歴を復元できる修正版の複製で全体の新計画を作る。旧明細がない場合や原本が揃わない場合、旧判断だけで進めない。
+
+新規 resource-control.mjs は NEW_UPSTREAM_PATH の許可された判断を確認し、ローカルに同名ファイルがなければ --decision add で受け入れる。両利用面なら共通文書を含め15パスになる。新旧のスクリプトを混在させず、既存の監査プロセスが終了した後に更新する。
+
+docs/SECURITY_ASSURANCE.json は自動変更しない。旧設定のままで shared / separate を利用できる。追加枠は毎回の事前承認が必要。全体上限や正式待機を変更する場合だけ配布ガイドの「実行資源と承認待ち」を参照し auditResources を統合する。旧版の評価には当時の方針を使い、新設定は新計画から適用する。対象外設定、責任者、監査期限、必須範囲、プロバイダー固定値の差を上限変更で吸収しない。開発中の旧補完票にあった自己申告の usage だけでは通らない。既に正式受領した全体監査のやり直しは不要だが、追加確認には親計測が必要。
+
 ## v0.30.0 事後受領の差分補完
 
 development の通常 state scan・plan で両配布先の security-gate/scripts/security-lib.mjs、references/commands.md と docs/SECURITY_ASSURANCE.md の固有変更を確認し、apply・再 scan する。state がなければ手動統合する。profile 変更不要。復旧時は共通ファイルと state・baseline を戻し履歴に追記する。

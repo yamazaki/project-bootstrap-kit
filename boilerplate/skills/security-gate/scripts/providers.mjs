@@ -104,7 +104,7 @@ function compareRemoteSource(plan, metadata, remote, reasons) {
       remote.targetDigest !== digest(metadata.target) || remote.sourceFingerprint !== metadata.source_ref ||
       !Array.isArray(remote.scopes) || digest(remote.scopes) !== digest(metadata.scope_paths)) reasons.push("preflight_report_mismatch");
   if (remote.maxSeconds !== (plan.auditBudget?.maxSeconds ?? plan.policy.maxSeconds) ||
-      remote.maxAgentInvocations !== plan.policy.maxAgentInvocations ||
+      remote.maxAgentInvocations !== (plan.auditBudget?.maxAgentInvocations ?? plan.policy.maxAgentInvocations) ||
       digest(remote.auditBudget ?? null) !== digest(plan.auditBudget ?? null) ||
       (plan.auditBudget && (remote.osvMaxSeconds !== plan.policy.maxSeconds || !remote.planDigest ||
         remote.planDigest !== metadata.audit_plan_digest))) reasons.push("preflight_budget_mismatch");
@@ -136,11 +136,11 @@ function auditUsage(plan, metadata, units, reasons) {
   const validTime = Number.isFinite(duration) && duration >= 0;
   const validCalls = Number.isSafeInteger(calls) && calls >= 1;
   const validCost = Number.isSafeInteger(yen) && yen >= 0;
-  const validLimit = Number.isSafeInteger(metadata.budget) && metadata.budget >= 1 && metadata.budget <= plan.policy.maxAgentInvocations;
+  const validLimit = Number.isSafeInteger(metadata.budget) && metadata.budget >= 1 && metadata.budget <= (plan.auditBudget?.maxAgentInvocations ?? plan.policy.maxAgentInvocations);
   if (budget && !estimate) reasons.push("missing_estimate");
   if (estimate && metadata.profile !== estimate.profile) reasons.push("estimate_profile_mismatch");
   if (!validLimit || !validCalls) reasons.push("invalid_budget_or_count");
-  if (validCalls && (calls > plan.policy.maxAgentInvocations || (validLimit && calls > metadata.budget))) reasons.push("budget_calls");
+  if (validCalls && (calls > (plan.auditBudget?.maxAgentInvocations ?? plan.policy.maxAgentInvocations) || (validLimit && calls > metadata.budget))) reasons.push("budget_calls");
   if (!validTime) reasons.push("invalid_duration");
   else if (duration > (budget?.maxSeconds ?? plan.policy.maxSeconds)) reasons.push("budget_time");
   if ((budget || metadata.attempts !== undefined) && !counts) reasons.push("invalid_attempts");
@@ -242,8 +242,13 @@ function inspectCloudflare(plan, dir, approval, runDigest, checkOnly) {
   }
   receipt.usage = auditUsage(plan, metadata, receipt.coverage?.total ?? null, reasons);
   if (plan.auditRunVersion) {
+    const parent = read("audit-run.json");
     const measured = verifyAuditRun(plan, metadata, preflight(plan), execution, read("audit-ticket.json"),
-      read("audit-run.json"), runDigest, root, reasons);
+      parent, runDigest, root, reasons);
+    if (parent?.resources && measured !== null) Object.assign(receipt.usage, {
+      elapsedSeconds: parent.elapsedMs / 1000, waitSeconds: parent.resources.waitMs / 1000,
+      tokens: parent.resources.tokens ?? null, remainingQuota: parent.resources.remainingQuota ?? null,
+    });
     receipt.usage.declaredSeconds = receipt.usage.seconds;
     receipt.usage.seconds = measured;
     if (reasons.some(reason => ["incomplete_parent_run", "unconfirmed_parent_record", "measurement_unverified",

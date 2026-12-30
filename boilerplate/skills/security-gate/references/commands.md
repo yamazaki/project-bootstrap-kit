@@ -117,7 +117,7 @@ If the remaining time cannot cover final validation, send `{"event":"stop","reas
 
 After the last content review, place architecture.md, coverage-ledger.json, findings.json, REPORT.md, FINDINGS-DETAIL.md and NEEDS-VALIDATION.md in run-01 and send `{"event":"finish"}`. The process includes both pinned validators, source recheck and report hashing in the interval, writes audit-run.json and emits runDigest, completed_at and duration_seconds. Preserve the digest in the trusted parent log separately from the report. Finalize the original run-metadata.json once, using those times, the ticket fields above and the actual attempts in send order. Only a complete parent record permits complete metadata. On interruption keep incomplete status and the reason.
 
-The interval runs from ticket issuance through final validation including waits. Use UTC ISO timestamps with milliseconds and a single monotonic elapsedMs. Round seconds upward for display. Differences over one second between clocks or from the declaration fail verification. Both unrounded measurements must fit the limit. Missing or discontinuous clocks require a new run.
+The total interval runs from ticket issuance through final validation. Only verified operator holds may be excluded from active time as described below. Use UTC ISO timestamps with milliseconds and a single monotonic elapsedMs. Round seconds upward for display. Differences over one second between clocks or from the declaration fail verification. Both unrounded measurements must fit the limit. Missing or discontinuous clocks require a new run.
 
 ```text
 node <skill>/scripts/security-gate.mjs check-cloudflare --plan <execution-plan> --approve-plan <execution-plan-integrity> --report <private-root>/run-01 --run-digest <trusted-parent-digest>
@@ -386,3 +386,146 @@ Confirm the resolved target directory before planning. Use a stable, isolated tr
 All surfaces use the same checks for identical inputs. Review any earlier selection, path translation or workspace preparation separately. Use OS permissions and isolation for direct agent/editor access, concurrent replacement, mounts or filesystems that cannot reliably expose links. The CLI cannot enforce those boundaries.
 
 Update security-gate on each surface. Preserve original evidence. Full scans do not require repetition solely for this change. For older partial scans where intermediate links cannot be ruled out, plan again and compare the manifest in a verified workspace. Repeat the audit if scope or entries differ or the original boundary remains uncertain.
+
+## Resource limits and approval waits
+
+Before start-audit or start-followup, collect applicable tool, scope, spending, sharing and test permissions together. Reuse valid approvals for the same scope. Do not launch the parent until all required decisions are in. A plan or estimated cost is not consent. Check readiness and preflight.auditBudget. Use the full audit plan digest to confirm its effective ceilings. Review controls with the operator. The optional auditResources policy in docs/SECURITY_ASSURANCE.md applies only to full and follow-up audits. Existing short scans and OSV retain their own limits.
+
+Both live commands use one private JSON-lines writer. Use the send/end/progress protocol above. Read each response before acting. The parent can also emit asynchronous progress with an action. Route these notices separately from acknowledgements. Progress shows activeMs, waitMs, totalMs, remainingMs (minimum active, elapsed and applicable expiry), remainingElapsedMs, remainingWaitMs, remainingCalls, remainingYen including reservations, dispatchMs after reserving finish time, pendingIds, idleMs, checkPending, estimateStatus, tokens and remainingQuota. Null means unavailable. The parent measures through final checks. Log preparation and packaging outside this interval separately.
+
+- At record_overrun, record why work exceeds the estimate. At reassess (over 150% of estimated time, calls or charges including reservations), review progress, remaining work and feasibility. Send e.g. `{"event":"assessment","reason":"extra checks","remaining":"two findings","forecast":"finish within remaining budget"}`. Preserve the actual assessment even if the next operation must stop. Only the hard ceilings stop an otherwise valid run. At preserveEvidence, stop new dispatch and finalize or preserve incomplete work. Insufficient reservations stop the parent. Do not use a rejected send as a capacity probe.
+- A local one-second timer checks time and inactivity without calling an AI. After checkAfterSeconds (default 900) without an accepted send/end, verify pending IDs with the execution platform. Report actual ends only. Polling, metrics and repeated notes cannot renew time or progress. Long work may continue within limits. Receipt of an end does not imply success.
+- When measured cumulative usage is available, send `{"event":"metrics","tokens":1400,"remainingQuota":5000}`. Do not estimate counters. If maxTokens is set, send a measured baseline before dispatch, include reserveTokens in each send and cumulative tokens in each end. Dispatch serially under this constraint. Stop if measurements disappear. No provider quota API is called. A parent cannot cap unreported external usage.
+- For service or transport failure send `{"event":"service","reason":"429"}` using 429, RESOURCE_EXHAUSTED, quota, network, agent_failed or parent_lost. These close incomplete. Never convert these to human wait, auto-retry, switch plans or evade limits. If the controller disappears, stdin EOF, errors, SIGINT/SIGTERM or the timer preserve an incomplete run when possible. A crash can leave just a ticket. Preserve it and the trusted transcript. Never stitch together two processes.
+
+Only when maxWaitSeconds is explicitly configured and a new operator decision is actually required, stop dispatch, settle all pending attempts and stop all other work. Send the first row below. Retain the challenge returned by the live parent. Have the configured owner approve that exact reason and scope. Store the second row as a new private file outside the run directory under the output root. Send the third row to the same parent only after approval.
+
+```jsonl
+{"event":"pause","reason":"additional human review","scope":"specific pending decision","stopped":true}
+{"challenge":"<challenge>","approved":true,"owner":"<policy owner>","decidedAt":"<ISO UTC>","reference":"<private consent record>"}
+{"event":"resume","decision":"consent-01.json","remainingSeconds":300}
+```
+
+On refusal stop immediately. Silence never resumes. The meter checks the run directory, source, plan, tools and expiry. No activity besides progress, resume or termination is allowed during a hold. Keep the host awake. A watchdog gap over 60 seconds or clock disagreement over one second fails closed. Operator verification of actual inactivity outside the parent remains necessary. elapsedMs is total time, resources.waitMs is the sum of verified holds and duration_seconds rounds up active time. Budget and plan expiry are independent. No wait extends the 24-hour plan authorization window or the original audit lifetime.
+
+### Deadline check before dispatch
+
+Read readiness.timeWindow or inspect-static --budget resources.timeWindow. The parent repeats the check before dispatch. The shortest applicable window wins across active and elapsed limits, local and receiving plan lifetimes (24 hours each), baseline expiry and separate approval expiry. The latter deadlines must be strictly later than expected completion. Check fits, limiting, remainingMs, requiredMs and action. If plan or receiver binds first, regenerate that plan or request and renew dependent approvals. For approval expiry, obtain fresh approval within the baseline lifetime. If baseline binds first, use a fresh full audit. Never rewrite timestamps.
+
+During a hold absolute deadlines still run. On resume report remainingSeconds as a positive whole number including final checks. The parent uses at least the outstanding original estimate and the finalization reserve. If no positive estimate remains, a fresh forecast is required. Revalidation consumes active time. A failed resume closes incomplete. During normal execution the forecast is advisory after initial dispatch while reservations and hard deadlines remain enforced.
+
+## Planned static follow-up
+
+Use this route on the **receiver** after a full receive-static request was executed with external-static and import-cloudflare returned an accepted result. It also reads v0.29.0 originals. Keep the original receiver plan, issued preflight, accepted result, separate trusted run digest, approvals and all original files at their original private locations. Never edit, reseal or import the old report against the revised source. An executor check alone, a rejection or an unsolicited report cannot be used here.
+
+1. Confirm the original request, trusted result digest, auditor identities, authorization, exclusions, limits and remaining time against the private records. Finish all fixes, tests, kit updates and builds. Commit the candidate, including regression sources. Include the gate update itself in the independent review. Keep private records outside the repository. Use a clean candidate checkout with verifiable ancestry. Keep the security boundary, full scope and provider pins unchanged. Only resource settings may differ. In the examples G points to the updated security-gate.mjs and P is a private directory (0700). Keep the offline database options for offline scans as shown at the top of this document.
+2. Put unchanged copies of the original receiver plan and accepted result in P if necessary. All names inside base.json, --static-base, --supplement and evidence references are relative to P. The old result still points to the original report directory. In base.json use the independently confirmed parent digest.
+
+```json
+{"plan":"old-plan.json","result":"accepted.json","runDigest":"<trusted parent digest>"}
+```
+
+```sh
+node "$G" plan --audit-role receive-static --target "$PWD" --ai-surface codex --trigger release --output-root "$P" --estimate "$P/estimate.json" --database-root "$DB" --database-at "$DB_AT" --save "$P/fixed.json"
+node "$G" inspect-static --plan "$P/fixed.json" --static-base base.json
+```
+
+3. Check reasons, findingIds, delta and resources privately. Exit 0 only confirms inspection ran. recover_evidence means restore missing history or clean the candidate and repeat inspection. For a shallow candidate, obtain authorization to deepen it from a trusted source or use a complete local clone. Keep the old clone untouched. Recover missingOrChanged from the trusted archive. Do not edit a sealed plan. If the original inventory or report cannot be recovered, the baseline expired, policy boundaries or pins changed, history diverged, files were deleted, renamed or changed mode, or impact cannot be bounded, obtain a fresh full audit. Never bypass a failed planned audit using retrospective intake.
+
+   Tracked additions and edits must match Git. For an existing unmanaged build output, add an outputs array to base.json with one object per changed output containing path, hash (original), basis and evidence ({path,sha256} for the original build record). Verify provenance against that record. For build_evidence_required also supply the new outputs, input hashes, build conditions and deployment evidence in review.json as in the retrospective examples above. Unknown additions or deleted outputs cannot qualify.
+
+4. Obtain a private per-round budget approval. resources.original and originalUsage describe the original limits and measurements. cumulative and runs include prior rounds. available.shared is the remaining common allowance, floored to whole seconds. available.separate is the project ceiling for a separately approved round. Copy resources.previous and delta.deltaDigest into a fresh budget.json. Use shared for normal remaining-budget use. Use separate only with explicit new authorization. An example follows.
+
+```json
+{
+  "mode":"separate","approved":true,"owner":"<policy owner>","reference":"<private approval>",
+  "purpose":"Review fixes and changed kit files","previous":"<resources.previous>","deltaDigest":"<delta.deltaDigest>",
+  "approvedAt":"<ISO UTC>","expiresAt":"<ISO UTC, no later than resources.expiresAt>",
+  "estimate":{"seconds":480,"agentInvocations":6,"additionalCostYen":0},
+  "limits":{"seconds":600,"agentInvocations":8,"additionalCostYen":0}
+}
+```
+
+   Reassess full scope if the changes span trust boundaries or approximate a full audit. At half the original file count or more, a specific scopeRationale in the approval is mandatory. File count alone cannot establish safety. Take the full route when coverage cannot be justified. With existing decisions, pass the same --decisions file through inspection, start and gate.
+
+```sh
+node "$G" inspect-static --plan "$P/fixed.json" --static-base base.json --budget budget.json
+# Confirm resources.canStart and review resources.action before launching the meter.
+node "$G" start-followup --plan "$P/fixed.json" --approve-plan "$FIXED_DIGEST" --static-base base.json --budget budget.json --directory round-01
+```
+
+   Wait for started. Use the resource protocol above. Meter every dispatch and retry. For example, send the first row before dispatch and the second only after the real independent reviewer has returned. Record the actual maximum cost reservation and measured cost. Keep all required critique and verification assignments. Complete the files in step 5 before sending finish.
+
+```jsonl
+{"event":"send","id":"review-1","role":"review","retry":false,"reserveSeconds":300,"reserveYen":0}
+{"event":"end","id":"review-1","agentId":"reviewer-id","outcome":"success","costYen":0}
+```
+
+5. Review every fix, affected unchanged caller, dependency and kit update. Obtain separate test authorization and run regression checks. Write review.json and tests.json in P/round-01. Use the same reviewer ID as the successful end and the actual completion time inside this run. Preserve all findings, including unresolved ones. Send `{"event":"finish"}` after the files are final. Retain the returned runDigest independently. A complete measurement does not imply accepted findings. Create follow-up.json with a supplement object. Copy the entire delta from inspection into supplement and add these fields. All evidence references use SHA-256 of the exact file bytes. The run reference uses the returned parent digest.
+
+
+```json
+{"reviewer":"reviewer-id","independent":true,"impact":"Explain all changed paths and affected callers","completedAt":"<ISO UTC>","noGaps":true,"verification":{"path":"round-01/review.json","sha256":"<hash>"},"regression":{"path":"round-01/tests.json","sha256":"<hash>"},"run":{"path":"round-01/follow-up-run.json","runDigest":"<parent digest>"}}
+```
+
+The following examples assume one tracked fix, an added test and an unchanged caller. Replace every example with observed facts. In review.json repeat the supplement's reviewer, independent, impact and completedAt exactly. Account for every findingIds entry once with the actual changed path and verified outcome. Record each new finding with a unique id, severity, affected path, resolved status, results and separate evidence reference. Unresolved findings block. Omit manual usage. The gate reads attempts, costs and clocks from the parent record.
+
+```json
+{
+  "deltaDigest":"<deltaDigest>", "reviewer":"reviewer-id", "independent":true,
+  "developer":"developer-id", "receiver":"receiver-id",
+  "independence":{"path":"sessions.json","sha256":"<hash>"},
+  "impact":"Explain all changed paths and affected callers", "completedAt":"<ISO UTC>",
+  "affected":["src/api.js","test.js","src/caller.js"], "gaps":[],
+  "resolutions":[{"id":"F1","path":"src/api.js","resolved":true,"results":"<independent verification>"}],
+  "newFindings":[],
+  "passed":true, "results":"<review scope, methods and conclusions>"
+}
+```
+
+sessions.json records the independent assignment. Check the underlying session and measurement logs.
+
+```json
+{"deltaDigest":"<deltaDigest>","reviewer":"reviewer-id","developer":"developer-id","receiver":"receiver-id","basis":"<separate session and role evidence>"}
+```
+
+tests.json must list the same affected paths in the same order, including every change and at least one verified unchanged impact target. Never invent an impact target to pass this check.
+
+```json
+{"deltaDigest":"<deltaDigest>","affected":["src/api.js","test.js","src/caller.js"],"passed":true,"results":"<commands, environment, cases and actual results>"}
+```
+
+6. Obtain current dependency evidence for fixed.json. Supply the same --decisions file to inspection and gate when decisions apply. Include still-valid original coverage decisions bound to the old plan and result. They cannot waive required coverage. Review all exclusions again for the revised target.
+
+```sh
+node "$G" run-osv --plan "$P/fixed.json" --approve-plan "$FIXED_DIGEST" --database-root "$DB" --database-at "$DB_AT" --save "$P/osv.json"
+node "$G" inspect-static --plan "$P/fixed.json" --static-base base.json --supplement follow-up.json
+```
+
+7. With only owner_decision pending, show the owner the evidence, limits and approvalDigest. Preserve their actual decision as owner.json. Its expiry cannot exceed the original completedAt plus baselineMaxAgeHours. A checksum does not authenticate the owner or reviewer. Verify identity and consent separately.
+
+```json
+{"digest":"<approvalDigest>","owner":"<policy owner>","accept":true,"reason":"<decision rationale>","decidedAt":"<ISO UTC>","expiresAt":"<ISO UTC>"}
+```
+
+Copy that object to follow-up.json as approval alongside supplement. Add only the following field inside approval, leaving owner.json intact.
+
+```json
+{"confirmation":{"path":"owner.json","sha256":"<hash>"}}
+```
+
+```sh
+node "$G" gate --plan "$P/fixed.json" --static-base base.json --supplement follow-up.json --osv-result "$P/osv.json"
+```
+
+Include other applicable --external-material records. Do not mix --cloudflare-result, --cloudflare-receipt or --external-audit with this route. staticAudit.state satisfied covers code only. Require overall READY and separate release authorization. A stale plan aborts before evaluation. Regenerate it and repeat inspection and approval.
+
+### Subsequent rounds
+
+Use one private output root for the chain. Preserve each immutable plan, ticket, budget, review, tests, original report, run and owner record. Use new names for every round and take the cumulative diff from the original. Copy base.json to a new file and append prior completed measurements in order. Keep the following fields next to the original plan, result and runDigest.
+
+```json
+{"history":[{"plan":"fixed.json","path":"round-01/follow-up-run.json","runDigest":"<prior digest>"}],"historyHead":"<last trusted digest>"}
+```
+
+Use this updated --static-base for every operation. Reconcile the complete history with independent parent logs, especially when moving storage. Inspect again, obtain a new authorization bound to the new head and review all findingIds including prior new findings. Earlier approvals cannot clear past overruns. A local follow-up-<previous>.json reserves one successor. Keep it even after interruption. Never delete it to retry. An incomplete or unaccounted round requires reconciliation and a new full baseline if continuity cannot be established. A final decision covers only the reviewed candidate.

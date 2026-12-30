@@ -2,6 +2,8 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { controls, deadlines, planDeadline, timeWindow, verifiedWait, validateResources } from "./resource-control.mjs";
+import { contentNames, verifyAuditRun } from "./audit-run.mjs";
 
 export const ROLES = Object.freeze({
   cloudflare: { role: "code-audit", profile: "security-audit-cloudflare", adapter: "cloudflare-audit-adapter" },
@@ -76,6 +78,7 @@ export function loadPolicy(target) {
   const policy = json(safePath(target, "docs/SECURITY_ASSURANCE.json"));
   if (policy.schemaVersion !== 1 || policy.providers?.codeAudit !== "cloudflare" || policy.providers?.dependencies !== "osv" || policy.mantis !== "explicit-request-only") fail("Unsupported security policy/providers.");
   for (const key of ["baselineMaxAgeHours", "dependencyMaxAgeHours", "maxSeconds", "maxAgentInvocations"]) if (!Number.isSafeInteger(policy[key]) || policy[key] < 1 || policy[key] > 100000) fail(`Invalid policy ${key}.`);
+  validateResources(policy.auditResources, fail);
   if (policy.codeAuditMaxSeconds !== undefined && (!Number.isSafeInteger(policy.codeAuditMaxSeconds) ||
       policy.codeAuditMaxSeconds < 1 || policy.codeAuditMaxSeconds > 100000)) fail("Invalid policy codeAuditMaxSeconds.");
   if (policy.maxAdditionalCostYen !== undefined && !nonnegative(policy.maxAdditionalCostYen)) fail("Invalid policy maxAdditionalCostYen.");
@@ -212,8 +215,8 @@ export function databaseSnapshot(root) {
 const nonnegative = value => Number.isSafeInteger(value) && value >= 0;
 function auditBudget(policy, scopes, fileCount, estimate = null) {
   const full = scopes.length === 1 && scopes[0] === ".";
-  const maxSeconds = full ? policy.codeAuditMaxSeconds ?? policy.maxSeconds : policy.maxSeconds;
-  const maxAgentInvocations = policy.maxAgentInvocations;
+  const maxSeconds = full ? policy.auditResources?.fullSeconds ?? policy.codeAuditMaxSeconds ?? policy.maxSeconds : policy.maxSeconds;
+  const maxAgentInvocations = full ? policy.auditResources?.fullCalls ?? policy.maxAgentInvocations : policy.maxAgentInvocations;
   const maxAdditionalCostYen = policy.maxAdditionalCostYen ?? 0;
   if (estimate !== null) {
     const fields = ["profile", "seconds", "agentInvocations", "additionalCostYen", "approvedAdditionalCostYen"];
@@ -225,7 +228,10 @@ function auditBudget(policy, scopes, fileCount, estimate = null) {
       fail("Invalid audit estimate or budget exceeded. Review time, calls and separate spending authorization.");
     }
   }
-  return { full, fileCount, maxSeconds, maxAgentInvocations, maxAdditionalCostYen, estimate };
+  const extra = full && policy.auditResources ? { controls: controls(policy, maxSeconds) } : {};
+  if (extra.controls && (extra.controls.maxElapsedSeconds < maxSeconds || extra.controls.finishReserveSeconds >= maxSeconds))
+    fail("Invalid elapsed or finalization limit.");
+  return { full, fileCount, maxSeconds, maxAgentInvocations, maxAdditionalCostYen, estimate, ...extra };
 }
 
 export function createPlan({ target, surface, trigger, scopes = ["."], outputRoot, network = "offline", inputs, capabilities = {}, estimate, auditRole, request, databaseRoot, databaseAt }, now = new Date()) {
@@ -252,7 +258,8 @@ export function createPlan({ target, surface, trigger, scopes = ["."], outputRoo
     schemaVersion: 1, kind: "security-plan", id: crypto.randomUUID(), createdAt: now.toISOString(),
     target, surface, trigger, scopes, outputRoot, network, policy, policyDigest: digest(policy), sourceFingerprint: source.fingerprint,
     sourceIdentity: sourceIdentity(target, source),
-    auditRunVersion: 1,
+    auditRunVersion: 1, deadlineVersion: 1,
+    ...(request?.planExpiresAt ? { requestExpiresAt: request.planExpiresAt } : {}),
     ...(auditRole ? { auditRole, ...(request ? { requestDigest: request.integrity } : {}) } : {}),
     auditBudget: auditBudget(policy, scopes, source.entries.length, estimate),
     inputs: [...new Set(dependencies)].sort(), inputHashes: Object.fromEntries(dependencies.map((file) => [file, digest(readFile(safePath(target, file)))])),
@@ -267,18 +274,23 @@ export function createPlan({ target, surface, trigger, scopes = ["."], outputRoo
 }
 export function preflight(plan) {
   validatePlan(plan);
+  return requestFor(plan);
+}
+
+function requestFor(plan) {
   const { independentAgents, skillRecognized, sandbox } = plan.capabilities;
   return seal({
     ...(plan.auditRunVersion === 1 ? { auditRunVersion: 1, policyDigest: plan.policyDigest,
       toolDigest: digest(plan.providers.cloudflare.lock) } : {}),
     ...(plan.auditRole ? { auditRole: plan.auditRole, ...(plan.requestDigest ? { requestDigest: plan.requestDigest } : {}) } : {}),
+    ...(plan.deadlineVersion === 1 ? { planExpiresAt: new Date(planDeadline(plan)).toISOString() } : {}),
     kind: "source-preflight-v1", sourceIdentity: plan.sourceIdentity ?? null,
     scopes: plan.scopes, excludedSegments: [...OMIT], excludedSkills: [".agents/skills/security-audit", ".claude/skills/security-audit"],
     method: "sha256-canonical-sorted-path-mode-sha256-v1", sourceFingerprint: plan.sourceFingerprint,
     targetDigest: digest(plan.target), toolVersion: plan.providers.cloudflare.lock?.version ?? null,
     independentAgents: independentAgents === true, skillRecognized: skillRecognized === true, sandbox: sandbox === true,
     planDigest: plan.integrity, auditBudget: plan.auditBudget ?? null,
-    maxSeconds: plan.auditBudget?.maxSeconds ?? plan.policy.maxSeconds, maxAgentInvocations: plan.policy.maxAgentInvocations,
+    maxSeconds: plan.auditBudget?.maxSeconds ?? plan.policy.maxSeconds, maxAgentInvocations: plan.auditBudget?.maxAgentInvocations ?? plan.policy.maxAgentInvocations,
     osvMaxSeconds: plan.policy.maxSeconds,
   });
 }
@@ -370,7 +382,7 @@ export function evaluate(plan, runs, now = new Date(), decisions = runs.decision
   validatePlan(plan, undefined, now);
   const report = assessEvidence(plan, runs, now, decisions, receipt);
   const code = ["accepted", "pending_validation"].includes(report.cloudflareStatus) ? runs.cloudflare : null;
-  const external = report.externalAudit;
+  const external = report.staticAudit ?? report.externalAudit;
   const satisfied = external?.state === "satisfied";
   const unresolved = code?.findings.filter(item => item.verdict === "needs_validation").length ?? external?.unresolved ?? null;
   const reasons = new Set(Array.isArray(receipt?.reasons) ? receipt.reasons : []);
@@ -383,6 +395,7 @@ export function evaluate(plan, runs, now = new Date(), decisions = runs.decision
   const budgetIssues = ["budget_time", "budget_calls", "budget_cost", "measurement_unverified", "clock_mismatch",
     "duration_mismatch", "parent_cost_mismatch", "parent_attempt_mismatch", "missing_estimate"]
     .filter(reason => reasons.has(reason));
+  if (report.staticAudit?.reasons.includes("budget")) budgetIssues.push("supplement_budget");
   const actions = [];
   const handoffIssues = [];
   function issue(keys, category, owner, action) {
@@ -406,11 +419,11 @@ export function evaluate(plan, runs, now = new Date(), decisions = runs.decision
   if (report.blocked.some(r => r.startsWith("Release requires"))) actions.push({ owner: "auditor", action: "audit_full_target" });
   if (report.blocked.some(r => r.startsWith("cloudflare:") && code)) actions.push({ owner: "developer", action: "resolve_code_blockers" });
   return { ...report, actions, assessment: {
-    progress, handoffIssues, audit: external ? (satisfied ? "external_satisfied" : "external_blocked") : report.cloudflareStatus, coverage: report.coverage, needsValidation: unresolved,
+    progress, handoffIssues, audit: report.staticAudit ? (satisfied ? "static_satisfied" : "static_blocked") : external ? (satisfied ? "external_satisfied" : "external_blocked") : report.cloudflareStatus, coverage: report.coverage, needsValidation: unresolved,
     runtimeValidation: "unknown", evidence: reasonCounts(report.blocked),
     environment: { role: plan.auditRole ?? "combined", independentAgents: plan.capabilities?.independentAgents === true,
       skillRecognized: plan.capabilities?.skillRecognized === true, sandbox: plan.capabilities?.sandbox === true },
-    budgetIssues, usage: code?.usage ?? null,
+    budgetIssues, usage: code?.usage ?? report.staticAudit?.usage ?? null,
     ownerReviewItems: report.review.length,
   } };
 }
@@ -426,6 +439,11 @@ function validFindingDecision(plan, result, owner, expiresAt, now) {
 // Historical evidence uses its own plan and the same evaluation time.
 function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = false) {
   const blocked = [], review = [];
+  const staticAudit = runs.staticBase !== undefined ? assessStatic(plan, runs.staticBase, runs.supplement, decisions, now, false) : null;
+  if (staticAudit) {
+    if (runs.cloudflare !== undefined || receipt !== undefined || runs.externalAudit !== undefined) blocked.push("static: conflicting_code_evidence");
+    blocked.push(...staticAudit.reasons.map(reason => "static: " + reason));
+  }
   const externalAudit = runs.externalAudit !== undefined ? assessExternalAudit(plan, runs.externalAudit, now, false, decisions) : null;
   if (externalAudit) {
     if (runs.cloudflare !== undefined || receipt !== undefined) blocked.push("external: conflicting_code_evidence");
@@ -446,7 +464,7 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
   if (plan.trigger === "release" && (plan.scopes.length !== 1 || plan.scopes[0] !== ".")) blocked.push("Release requires a full-target baseline; a scoped audit alone cannot pass this gate.");
   for (const id of Object.keys(ROLES)) {
     const result = runs[id];
-    if (id === "cloudflare" && externalAudit && !result && !receipt) continue;
+    if (id === "cloudflare" && (externalAudit || staticAudit) && !result && !receipt) continue;
     if (id === "cloudflare" && receipt) { blocked.push("cloudflare: " + cloudflareStatus); continue; }
     if (id === "cloudflare" && result) cloudflareStatus = "invalid_result";
     if (!result) { blocked.push(`${id}: not_run`); continue; }
@@ -489,7 +507,7 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
     if (result.coverageGaps?.length) blocked.push(`${id}: incomplete coverage`);
   }
   if (!plan.policy.owner?.trim()) review.push("Configure and review the project security owner.");
-  return { schemaVersion: 1, ...(externalAudit ? { externalAudit } : {}), cloudflareStatus, coverage, state: blocked.length ? "BLOCKED" : review.length ? "REVIEW_REQUIRED" : "READY", blocked, review, planDigest: plan.integrity, note: "Evidence validation is not proof of the reviewer identity, absence of vulnerabilities, or approval to publish." };
+  return { schemaVersion: 1, ...(externalAudit ? { externalAudit } : {}), ...(staticAudit ? { staticAudit } : {}), cloudflareStatus, coverage, state: blocked.length ? "BLOCKED" : review.length ? "REVIEW_REQUIRED" : "READY", blocked, review, planDigest: plan.integrity, note: "Evidence validation is not proof of the reviewer identity, absence of vulnerabilities, or approval to publish." };
 }
 export function acceptFindings(plan, provider, result, ids, reason, expiresAt, approval, mitigation) {
   requireApproval(plan, approval); checkSeal(result);
@@ -774,7 +792,7 @@ function committedFiles(target, commit) {
   return files;
 }
 
-function externalDelta(plan, review, reportDigest, diff) {
+function externalDelta(plan, review, reportDigest, diff, checkModes = false) {
   const stop = (reason, path) => ({ state: "full_review", reason, path });
   const commit = plan.sourceIdentity?.commit;
   if (!commit || typeof review.commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(review.commit) ||
@@ -788,8 +806,15 @@ function externalDelta(plan, review, reportDigest, diff) {
     const prior = new Map(review.files.map(r => [r.path, r]));
     const current = new Map(snapshot(plan.target, plan.scopes).entries.map(r => [r.path, r]));
     const files = [];
+    if (checkModes) {
+      for (const [name, entry] of prior) {
+        if (current.has(name) && current.get(name).mode !== entry.mode) return stop("mode_changed", name);
+      }
+    }
     for (const [name, entry] of old) {
-      if (entry.hash !== prior.get(name)?.hash) return stop("original_inventory", name);
+      if (entry.hash !== prior.get(name)?.hash || (checkModes &&
+          ((entry.mode === "100755") !== !!(prior.get(name).mode & 0o100) || prior.get(name).generated === true)))
+        return stop("original_inventory", name);
       if (entry.mode !== head.get(name)?.mode) return stop("deletion_rename_or_mode", name);
     }
     for (const [name, entry] of head) {
@@ -1168,4 +1193,347 @@ function verifiedSupplement(plan, review, item, proof, received, file) {
         (row.distributed && (!documented(row.destination) || !affected.includes(row.path)))) return false;
   }
   return !outputs.size;
+}
+
+// Historical plans must never authorize execution. Reconstruct their request only
+// to check the retained, already imported parent run against its original binding.
+function staticBaseline(plan, base, file, decisions, now) {
+  const old = json(file(base.plan)), result = json(file(base.result));
+  checkSeal(old);
+  checkSeal(result);
+  const budget = old.auditBudget;
+  if (!Array.isArray(old.sourceEntries)) fail("restore_original_inventory");
+  if (securityBoundary(old.policy) !== securityBoundary(plan.policy) ||
+      digest(old.providers.osv.lock) !== digest(plan.providers.osv.lock) ||
+      digest(old.providers.cloudflare.lock) !== digest(plan.providers.cloudflare.lock)) fail("incompatible_policy_or_tools");
+  if ([old, plan].some(p => p.auditRole !== "receive-static" || p.requestDigest !== undefined ||
+      p.auditRunVersion !== 1 || p.kind !== "security-plan" || p.schemaVersion !== 1 ||
+      p.scopes.length !== 1 || p.scopes[0] !== "." || !p.auditBudget.estimate) ||
+      digest(old.policy) !== old.policyDigest ||
+      !Array.isArray(old.sourceEntries) || digest(old.sourceEntries) !== old.sourceFingerprint ||
+      digest(old.sourceEntries.map(e => e.path)) !== old.sourceIdentity.files ||
+      digest(old.sourceEntries.map(e => [e.path, e.hash])) !== old.sourceIdentity.contents ||
+      inside(plan.target, old.outputRoot) || fs.realpathSync(old.outputRoot) !== old.outputRoot ||
+      digest(budget) !== digest(auditBudget(old.policy, old.scopes, old.sourceEntries.length, budget.estimate)) ||
+      result.kind !== "security-result" || result.schemaVersion !== 1 || result.provider !== "cloudflare" ||
+      result.planDigest !== old.integrity || result.sourceFingerprint !== old.sourceFingerprint ||
+      result.crossEnvironment?.commit !== old.sourceIdentity.commit || result.state !== "complete" ||
+      result.execution !== "reported_complete" || result.validators.findings !== "passed" ||
+      result.validators.coverage !== "passed" || result.coverageGaps.length ||
+      digest(result.auditBudget) !== digest(budget) || result.runDigest !== base.runDigest ||
+      digest(result.evidence.map(e => e.digest)) !== result.reportDigest) fail("Invalid static baseline.");
+  const root = path.dirname(result.evidence[0].path);
+  const names = ["run-metadata.json", ...contentNames, "audit-ticket.json", "audit-run.json", "source-identity.json"];
+  if (result.evidence.length !== names.length) fail("Incomplete original.");
+  const read = name => json(safePath(root, name));
+  for (const [index, name] of names.entries()) {
+    const entry = result.evidence[index];
+    try {
+      if (entry.path !== path.join(root, name) ||
+          digest(readFile(safePath(old.outputRoot, path.relative(old.outputRoot, entry.path).split(path.sep).join("/")))) !== entry.digest)
+        fail("changed");
+    } catch { fail("restore_original:" + name); }
+  }
+  const metadata = read("run-metadata.json"), run = read("audit-run.json"), ticket = read("audit-ticket.json");
+  const reasons = [];
+  const execution = read("source-identity.json");
+  const seconds = verifyAuditRun(old, metadata, requestFor(old), execution, ticket,
+    run, base.runDigest, root, reasons);
+  const findings = read("findings.json").map(row => ({ id: row.fingerprint, verdict: row.verdict,
+    severity: row.verdict === "confirmed" ? row.severity.overall_severity : null }));
+  if (execution.independentAgents !== true || execution.skillRecognized !== true ||
+      metadata.execution_policy !== "sandboxed-source-and-local-only" ||
+      !Number.isSafeInteger(metadata.budget) || metadata.budget < 1 || metadata.budget > budget.maxAgentInvocations ||
+      reasons.length || metadata.run_status !== "complete" || metadata.completed_at !== result.completedAt ||
+      digest(findings) !== digest(result.findings) || new Set(findings.map(f => f.id)).size !== findings.length ||
+      findings.some(f => !documented(f.id)) || seconds !== result.usage.seconds ||
+      metadata.agent_invocations !== result.usage.agentInvocations || metadata.additional_cost_yen !== result.usage.additionalCostYen)
+    fail("Invalid retained run.");
+  if (seconds > budget.maxSeconds || metadata.agent_invocations > metadata.budget ||
+      metadata.additional_cost_yen > budget.estimate.approvedAdditionalCostYen) fail("original_budget_exceeded");
+  const pending = [];
+  assessCoverage(old, result, decisions, now, reasons, pending);
+  return { old, result, reasons: [...reasons, ...pending], callLimit: metadata.budget };
+}
+
+export function inspectStatic(plan, base, supplement, decisions = [], now = new Date(), requested) {
+  validatePlan(plan, undefined, now);
+  return assessStatic(plan, base, supplement, decisions, now, true, requested);
+}
+
+function assessStatic(plan, baseName, supplement, decisions, now, inspect, requested) {
+  const out = { state: "BLOCKED", reasons: [] };
+  const stop = reason => { out.reasons.push(reason); return out; };
+  const file = name => safePath(plan.outputRoot, name);
+  const proof = ref => {
+    const bytes = readFile(file(ref.path));
+    return bytes.length > 0 && digest(bytes) === ref.sha256;
+  };
+  let failure = "invalid_original";
+  try {
+    if (fs.realpathSync(plan.outputRoot) !== plan.outputRoot || inside(plan.target, plan.outputRoot) ||
+        (process.platform !== "win32" && (fs.statSync(plan.outputRoot).mode & 0o077))) return stop("unsafe_output_root");
+    const base = json(file(baseName));
+    const { old, result, reasons, callLimit } = staticBaseline(plan, base, file, decisions, now);
+    out.reported = "complete";
+    out.binding = digest([old.integrity, result.integrity, plan.integrity]);
+    out.reasons.push(...reasons);
+    const expires = Date.parse(result.completedAt) + old.policy.baselineMaxAgeHours * 3600000;
+    if (now.getTime() >= expires || Date.parse(result.completedAt) > Date.parse(plan.createdAt)) return stop("stale_baseline");
+    const review = { commit: old.sourceIdentity.commit, files: old.sourceEntries, owner: plan.policy.owner, completedAt: result.completedAt };
+    const expected = followUpTree(plan, old, { ...base, reportDigest: result.reportDigest }, proof);
+    if (inspect) {
+      out.delta = expected;
+      if (!expected.files) out.action = expected.state === "recover" ? "restore_history_or_clean_candidate_and_reinspect" : "obtain_full_audit";
+    }
+    if (!expected.files) return stop(expected.state === "recover" ? "recover_evidence" : "full_review_required");
+    expected.deltaDigest = digest([out.binding, expected.deltaDigest]);
+    failure = "invalid_follow_up_history";
+    const { ledger, consume } = followUpLedger(plan, base, file, result, old, callLimit, expires, expected, now, requested);
+    if (inspect) {
+      out.resources = ledger;
+      out.resources.crossCheckout = old.target !== plan.target;
+      out.resources.changedFiles = expected.files.length;
+      out.resources.reviewScale = expected.files.length * 2 >= old.sourceEntries.length ? "reassess_full_scope" : "review_impact";
+      if (out.reasons.length) Object.assign(ledger, { canStart: false, action: "resolve_coverage" });
+      if (out.resources.reviewScale === "reassess_full_scope" && !documented(ledger.authorization?.scopeRationale))
+        Object.assign(ledger, { canStart: false, action: "justify_bounded_impact_or_full_audit" });
+    }
+    const ids = [...new Set([...result.findings.filter(f => f.verdict !== "rejected").map(f => f.id), ...ledger.findingIds])];
+    out.unresolved = ids.length;
+    if (inspect) out.findingIds = ids;
+    if (!supplement) return stop("supplement_required");
+    failure = "invalid_supplement";
+    const decision = json(file(supplement)), delta = decision.supplement;
+    review.assurance = { supplement: delta };
+    if (delta.deltaDigest !== expected.deltaDigest || Date.parse(delta.completedAt) < Date.parse(plan.createdAt) ||
+        !verifiedSupplement(plan, review, { differences: { delta: expected }, reportDigest: result.reportDigest }, proof, now, file))
+      return stop(failure);
+    const check = json(file(delta.verification.path));
+    const people = [check.developer, check.receiver, plan.policy.owner];
+    if (!people.every(documented) || people.some(id => id.trim().toLowerCase() === delta.reviewer.trim().toLowerCase()) ||
+        !proof(check.independence) || [delta.verification.sha256, delta.regression.sha256].includes(check.independence.sha256))
+      return stop("independence");
+    const sessions = json(file(check.independence.path));
+    if (sessions.deltaDigest !== expected.deltaDigest || sessions.reviewer !== delta.reviewer ||
+        sessions.developer !== check.developer || sessions.receiver !== check.receiver ||
+        !documented(sessions.basis)) return stop("independence");
+    const changed = new Set(expected.files.map(f => f.path));
+    const affected = new Set(check.affected);
+    if (affected.size <= changed.size || expected.files.some(f => !affected.has(f.path))) return stop("impact");
+    const remaining = new Set(ids);
+    if (!Array.isArray(check.resolutions) || !Array.isArray(check.newFindings)) return stop("finding_inventory");
+    failure = "budget_or_measurement";
+    const { record, actual } = consume(delta.run, true);
+    if ((expected.files.length * 2 >= old.sourceEntries.length && !documented(record.authorization.scopeRationale)) ||
+        record.reviewer !== delta.reviewer || record.verification !== delta.verification.sha256 ||
+        record.regression !== delta.regression.sha256 || Date.parse(delta.completedAt) < Date.parse(record.startedAt) ||
+        Date.parse(delta.completedAt) > Date.parse(record.completedAt) ||
+        digest(record.findingIds) !== digest(check.newFindings.map(row => row.id)) ||
+        (check.usage !== undefined && digest(check.usage) !== digest(actual))) return stop(failure);
+    out.usage = ledger.cumulative;
+    if (inspect) Object.assign(ledger, { canStart: false, action: "review_measured_result", actual, budget: record.budget,
+      totalMs: record.elapsedMs, waitMs: record.resources.waitMs, tokens: record.resources.tokens ?? null,
+      authorization: record.authorization, available: allowance(plan, ledger.original, ledger.cumulative) });
+    for (const row of check.resolutions) {
+      if (!remaining.delete(row.id) || row.resolved !== true || !documented(row.results) ||
+          !changed.has(row.path)) return stop("unresolved_finding");
+    }
+    const seen = new Set([...ids, ...result.findings.map(f => f.id)]);
+    for (const row of check.newFindings) {
+      if (!documented(row.id) || seen.has(row.id) || !documented(row.severity) ||
+          !affected.has(row.path) || row.resolved !== true || !documented(row.results) ||
+          !proof(row.evidence)) return stop("unresolved_finding");
+      seen.add(row.id);
+    }
+    out.unresolved = remaining.size;
+    if (out.unresolved) return stop("unresolved_finding");
+    if (out.reasons.length) return out;
+    failure = "owner_decision";
+    const approvalDigest = digest([out.binding, delta, decisions]);
+    if (inspect) out.approvalDigest = approvalDigest;
+    const approval = decision.approval;
+    if (!approval || approval.digest !== approvalDigest || approval.owner !== plan.policy.owner || approval.accept !== true ||
+        !documented(approval.reason) || !proof(approval.confirmation) ||
+        [delta.verification.sha256, delta.regression.sha256, check.independence.sha256].includes(approval.confirmation.sha256) ||
+        !(Date.parse(record.completedAt) <= Date.parse(approval.decidedAt) && Date.parse(approval.decidedAt) <= now.getTime() &&
+          now.getTime() < Date.parse(approval.expiresAt) && Date.parse(approval.expiresAt) <= expires)) return stop(failure);
+    const { confirmation, ...statement } = approval;
+    if (digest(json(file(confirmation.path))) !== digest(statement)) return stop(failure);
+    out.state = "satisfied";
+    return out;
+  } catch (error) {
+    if (inspect && error.message?.startsWith("restore_original:")) out.missingOrChanged = error.message.slice(17);
+    if (["restore_original_inventory", "incompatible_policy_or_tools", "original_budget_exceeded"].includes(error.message))
+      return stop(error.message);
+    if (inspect && failure === "invalid_original") out.action = "restore_trusted_plan_result_and_report_at_original_location";
+    return stop(failure);
+  }
+}
+
+// Execution limits can change prospectively. Never reinterpret the original ticket.
+function securityBoundary({ auditResources, codeAuditMaxSeconds, maxSeconds, maxAgentInvocations, maxAdditionalCostYen, ...rest }) {
+  return digest(rest);
+}
+
+function followUpTree(plan, old, base, proof) {
+  const commit = old.sourceIdentity.commit;
+  const git = args => spawnSync("git", args, { cwd: plan.target, timeout: 10000, encoding: "utf8",
+    env: { PATH: process.env.PATH, GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" } });
+  const stop = (reason, recovery = false) => ({ state: recovery ? "recover" : "full_review", reason });
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(commit) || !plan.sourceIdentity?.commit) return stop("missing_commit");
+  if (fs.lstatSync(path.join(plan.target, ".git")).isSymbolicLink()) return stop("unsafe_git_path");
+  if (git(["cat-file", "-t", commit]).stdout?.trim() !== "commit") return stop("restore_original_commit", true);
+  if (git(["merge-base", "--is-ancestor", commit, plan.sourceIdentity.commit]).status !== 0)
+    return git(["rev-parse", "--is-shallow-repository"]).stdout?.trim() === "true"
+      ? stop("deepen_candidate_history", true) : stop("unrelated_history");
+  if (git(["diff-index", "--cached", "--quiet", "HEAD", "--"]).status !== 0) return stop("resolve_index_changes", true);
+  const files = old.sourceEntries.map(row => ({ ...row }));
+  const byPath = new Map(files.map(row => [row.path, row]));
+  const outputs = new Set();
+  for (const entry of base.outputs ?? []) {
+    const original = byPath.get(entry.path);
+    if (!original || original.hash !== entry.hash || outputs.has(entry.path) || !documented(entry.basis) ||
+        !proof(entry.evidence)) return stop("unknown_output");
+    outputs.add(entry.path);
+    Object.assign(original, { generated: true, basis: entry.basis, evidence: entry.evidence });
+  }
+  const review = { commit, files };
+  const delta = externalDelta(plan, review, base.reportDigest, compareExternalFiles(plan, files), true);
+  if (["unsupported_or_unavailable_tree","uncommitted","missing_history_or_inventory"].includes(delta.reason)) delta.state = "recover";
+  return delta;
+}
+
+const units = ["seconds", "agentInvocations", "additionalCostYen"];
+const amounts = fn => Object.fromEntries(units.map(k => [k, fn(k)]));
+const validAmounts = a => a && units.every(k => Number.isSafeInteger(a[k]) && a[k] >= (k === "additionalCostYen" ? 0 : 1));
+const within = (usage, limits) => units.every(k => usage[k] <= limits[k]);
+function caps(b) {
+  return { seconds: b.maxSeconds, agentInvocations: b.maxAgentInvocations, additionalCostYen: b.estimate.approvedAdditionalCostYen };
+}
+function allowance(plan, original, used) {
+  const r = plan.policy.auditResources ?? {};
+  const current = caps(plan.auditBudget);
+  const shared = amounts(k => Math.max(0, Math.floor(Math.min(current[k], original[k]) - used[k])));
+  const separate = { seconds: r.followUpSeconds ?? current.seconds, agentInvocations: r.followUpCalls ?? current.agentInvocations,
+    additionalCostYen: plan.auditBudget.maxAdditionalCostYen };
+  return { shared, separate };
+}
+
+function approvedBudget(auth, context, policy, now) {
+  if (!auth || !["shared","separate"].includes(auth.mode) || auth.approved !== true || !documented(auth.purpose) ||
+      !documented(auth.reference) || !documented(policy.owner) || auth.owner !== policy.owner ||
+      auth.previous !== context.previous || auth.deltaDigest !== context.deltaDigest ||
+      !validAmounts(auth.estimate) || !validAmounts(auth.limits) || !within(auth.estimate, auth.limits) ||
+      !within(auth.limits, context.available[auth.mode]) ||
+      !(context.after <= Date.parse(auth.approvedAt) && Date.parse(auth.approvedAt) <= now &&
+        now < Date.parse(auth.expiresAt) && Date.parse(auth.expiresAt) <= context.expires)) fail("invalid_budget_approval");
+  const limits = auth.limits, settings = controls(policy, limits.seconds);
+  if (settings.finishReserveSeconds >= limits.seconds || settings.maxElapsedSeconds < limits.seconds) fail("invalid_reserve");
+  return { maxSeconds: limits.seconds, maxAgentInvocations: limits.agentInvocations, controls: settings,
+    estimate: { ...auth.estimate, approvedAdditionalCostYen: limits.additionalCostYen } };
+}
+
+function followUpLedger(plan, base, file, result, old, callLimit, expires, expected, now, requested) {
+  const original = { ...caps(old.auditBudget), agentInvocations: callLimit };
+  const used = amounts(k => result.usage[k]);
+  const ledger = { originalDigest: result.integrity, original, originalUsage: { ...used }, cumulative: used, previous: result.integrity,
+    after: Date.parse(result.completedAt), expires, expiresAt: new Date(expires).toISOString(), rounds: 0, findingIds: [] };
+  ledger.runs = [];
+  const history = base.history ?? [];
+  if (!Array.isArray(history) || history.length > 1000) fail("invalid_history");
+  function reservation() {
+    const name = safePath(plan.outputRoot, "follow-up-" + ledger.previous + ".json", { missing: true });
+    return fs.existsSync(name) ? json(name) : null;
+  }
+  const consume = (ref, latest) => {
+    const record = json(file(ref.path));
+    checkSeal(record);
+    const reserved = reservation();
+    if (!reserved || !documented(record.runId) || record.runId !== reserved.runId ||
+        ref.path !== reserved.directory + "/follow-up-run.json") fail("conflicting_follow_up");
+    const ticket = json(file(reserved.directory + "/follow-up-ticket.json"));
+    checkSeal(ticket);
+    const fields = ["kind", "runId", "planDigest", "original", "deltaDigest", "authorization", "budget", "startedAt"];
+    if (fields.some(k => digest(record[k]) !== digest(ticket[k])) ||
+        digest(readFile(file(reserved.directory + "/review.json"))) !== record.verification ||
+        digest(readFile(file(reserved.directory + "/tests.json"))) !== record.regression)
+      fail("changed_round_evidence");
+    const { authorization: auth, budget, attempts, startedAt, completedAt } = record;
+    const start = Date.parse(startedAt), end = Date.parse(completedAt);
+    if (!sha256(record.deltaDigest) || record.kind !== "static-follow-up-v1" || ref.runDigest !== record.integrity ||
+        record.status !== "complete" || record.stopReason !== null || record.original !== result.integrity ||
+        !(ledger.after <= start && start <= end && end <= now.getTime() && end <= Date.parse(auth.expiresAt)) ||
+        !Number.isFinite(record.elapsedMs) || record.elapsedMs < 0 || Math.abs(end - start - record.elapsedMs) > 1000 ||
+        !Array.isArray(attempts) || !attempts.length || !Array.isArray(record.findingIds) ||
+        !record.findingIds.every(documented)) fail("invalid_history");
+    const historical = latest ? plan : json(file(ref.plan));
+    checkSeal(historical);
+    if (end >= planDeadline(historical) || end >= expires || end >= Date.parse(auth.expiresAt) ||
+        historical.integrity !== record.planDigest || digest(historical.policy) !== historical.policyDigest ||
+        digest(historical.providers.cloudflare.lock) !== digest(old.providers.cloudflare.lock) ||
+        digest(historical.providers.osv.lock) !== digest(old.providers.osv.lock) ||
+        securityBoundary(historical.policy) !== securityBoundary(old.policy) ||
+        historical.auditRole !== "receive-static" || !historical.auditBudget.full ||
+        digest(historical.auditBudget) !== digest(auditBudget(historical.policy, historical.scopes,
+          historical.auditBudget.fileCount, historical.auditBudget.estimate))) fail("invalid_history_plan");
+    const context = { ...ledger, available: allowance(historical, original, used),
+      after: Math.max(ledger.after, Date.parse(historical.createdAt)), deltaDigest: latest ? expected.deltaDigest : record.deltaDigest };
+    if (digest(budget) !== digest(approvedBudget(auth, context, historical.policy, start)) ||
+        record.deltaDigest !== context.deltaDigest) fail("invalid_history_budget");
+    const wait = verifiedWait(record, start, budget, fail, historical.policy.owner);
+    const seen = new Set();
+    let cost = 0;
+    for (const a of attempts) {
+      if (!documented(a.id) || seen.has(a.id) || !nonnegative(a.costYen) ||
+          !(start <= Date.parse(a.startedAt) && Date.parse(a.startedAt) <= Date.parse(a.endedAt) && Date.parse(a.endedAt) <= end))
+        fail("invalid_measurement");
+      seen.add(a.id);
+      cost += a.costYen;
+    }
+    const actual = { seconds: Math.ceil((Math.max(end - start, record.elapsedMs) - wait) / 1000),
+      agentInvocations: attempts.length, additionalCostYen: cost };
+    if (!within(actual, auth.limits) || !documented(record.reviewer) ||
+        record.reviewer.trim().toLowerCase() === historical.policy.owner.trim().toLowerCase() ||
+        !attempts.some(a => a.outcome === "success" && a.agentId === record.reviewer))
+      fail("budget_or_reviewer");
+    for (const key of units) {
+      used[key] += actual[key];
+      if (used[key] > Number.MAX_SAFE_INTEGER) fail("invalid_history_total");
+    }
+    ledger.runs.push({ digest: record.integrity, mode: auth.mode, estimate: auth.estimate, limits: auth.limits,
+      actual, totalMs: record.elapsedMs, waitMs: wait, tokens: record.resources.tokens ?? null });
+    ledger.rounds++;
+    ledger.previous = record.integrity;
+    if (latest && reservation()) fail("superseded_measurement");
+    ledger.after = end;
+    ledger.findingIds = [...new Set([...ledger.findingIds, ...record.findingIds])];
+    return { record, actual };
+  };
+  for (const ref of history) consume(ref, false);
+  if ((history.length || base.historyHead !== undefined) && base.historyHead !== ledger.previous) fail("invalid_history_head");
+  ledger.after = Math.max(ledger.after, Date.parse(plan.createdAt));
+  ledger.deltaDigest = expected.deltaDigest;
+  ledger.available = allowance(plan, original, used);
+  ledger.policy = plan.auditBudget;
+  ledger.originalElapsedSeconds = result.usage.elapsedSeconds ?? result.usage.seconds;
+  ledger.originalWaitSeconds = result.usage.waitSeconds ?? 0;
+  ledger.planExpiresAt = new Date(planDeadline(plan)).toISOString();
+  ledger.canStart = false;
+  ledger.action = "obtain_bound_budget_approval";
+  ledger.originalEstimate = old.auditBudget.estimate;
+  ledger.policyCeilings = { full: caps(plan.auditBudget), separate: ledger.available.separate,
+    maxAdditionalCostYen: plan.auditBudget.maxAdditionalCostYen };
+  if (requested) {
+    try {
+      const auth = json(file(requested));
+      ledger.authorization = auth;
+      ledger.budget = approvedBudget(auth, ledger, plan.policy, now.getTime());
+      ledger.timeWindow = timeWindow(ledger.budget, deadlines(plan, expires, auth), now.getTime());
+      ledger.canStart = ledger.timeWindow.fits;
+      ledger.action = ledger.timeWindow.action ?? "confirm_scope_and_start";
+    } catch { ledger.action = "check_approval_binding_limits_and_expiry"; }
+  }
+  if (reservation()) Object.assign(ledger, { canStart: false, action: "retain_prior_run_and_extend_history" });
+  return { ledger, consume };
 }

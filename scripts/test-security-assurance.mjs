@@ -5,8 +5,9 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { inspectExternal, reviewExternal, includeExternal, snapshot, acceptFindings, auditStats, createPlan, coverageSummary, diagnose, preflight, digest, evaluate, installed, json, readFile, reuseResult, safePath, seal, validatePlan } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
+import { inspectStatic, inspectExternal, reviewExternal, includeExternal, snapshot, acceptFindings, auditStats, createPlan, coverageSummary, diagnose, preflight, digest, evaluate, installed, json, readFile, reuseResult, safePath, seal, validatePlan } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
 import { installProvider } from "../boilerplate/skills/security-gate/scripts/install.mjs";
+import { resourceClock, verifiedWait } from "../boilerplate/skills/security-gate/scripts/resource-control.mjs";
 import { startAudit, readiness, staticMetadata } from "../boilerplate/skills/security-gate/scripts/audit-run.mjs";
 import { checkCloudflare, importCloudflare, importOsv, noDependencies, normalizeOsv, runOsv } from "../boilerplate/skills/security-gate/scripts/providers.mjs";
 import { dryRun, apply } from "../upgrades/security-assurance/handler.mjs";
@@ -88,9 +89,9 @@ function authorization(plan, request) {
 }
 const launch = id => ({ event: "send", id, role: "review", retry: false, reserveYen: 0, reserveSeconds: 2 });
 const end = id => ({ event: "end", id, agentId: "agent-" + id, outcome: "success", costYen: 0 });
-function runFixture(f, plan, request = preflight(plan)) {
+function runFixture(f, plan, request = preflight(plan), findings = []) {
   const session = startAudit(plan, plan.integrity, plan.sourceIdentity.commit, request, authorization(plan, request));
-  const root = cfReport({ ...f, outputRoot: plan.outputRoot }, plan);
+  const root = cfReport({ ...f, outputRoot: plan.outputRoot }, plan, findings);
   for (const event of [launch("one"), launch("two"), end("two"), end("one")]) session.event(event);
   const run = session.finish(root);
   assert.equal(run.status, "complete", run.stopReason);
@@ -837,6 +838,465 @@ try {
     assert(!blocked.externalReady);
     assert.deepEqual(blocked.issues.map(i => i.action), ["provide_estimated_request", "use_original_request",
       "compare_local_snapshots_including_untracked"]);
+  });
+  await test("full and delegated preflight refuse an estimate beyond either plan before dispatch", async f => {
+    const p = await setupRun(f);
+    const almost = new Date(Date.now() - 86400000 + 5000).toISOString();
+    const plan = seal({ ...p, createdAt: almost });
+    const request = preflight(plan);
+    assert.equal(readiness(plan).timeWindow.action, "renew_plan_and_reapprove");
+    assert.throws(() => startAudit(plan, plan.integrity, plan.sourceIdentity.commit, request,
+      authorization(plan, request)), /renew_plan_and_reapprove/u);
+    const receiver = seal({ ...f.make({ auditRole: "receive-static", estimate: p.auditBudget.estimate }), createdAt: almost });
+    const issued = preflight(receiver);
+    const exec = f.make({ request: issued, estimate: null });
+    assert.equal(readiness(exec, issued).timeWindow.limiting, "receiver");
+    assert.throws(() => startAudit(exec, exec.integrity, exec.sourceIdentity.commit, issued,
+      authorization(exec, issued)), /renew_receiver_request/u);
+    const fresh = seal({ ...p, createdAt: new Date(Date.now() - 86400000 + 55000).toISOString() });
+    const r = preflight(fresh);
+    const parent = startAudit(fresh, fresh.integrity, fresh.sourceIdentity.commit, r, authorization(fresh, r));
+    assert(parent.progress().remainingMs <= 55000);
+    assert(!parent.canFinish(56));
+    assert.throws(() => parent.event({ ...launch("late"), reserveSeconds: 56 }), /time/u);
+  });
+  await test("earliest limit bounds running work, approval holds and remaining estimates", f => {
+    const start = Date.now();
+    let ms = 0;
+    const budget = { ...f.make().auditBudget, controls: { maxWaitSeconds: 3600, maxElapsedSeconds: 4200,
+      finishReserveSeconds: 5, checkAfterSeconds: 900 } };
+    const make = limits => resourceClock(budget, reason => { throw Error(reason); }, () => digest("stable"),
+      x => x, { wall: () => start + ms, mono: () => ms }, limits);
+    const pause = { event: "pause", stopped: true, reason: "owner review", scope: "tests" };
+    const resume = (challenge, remainingSeconds) => ({ event: "resume", remainingSeconds,
+      decision: { challenge, approved: true, owner: "operator", reference: "approval", decidedAt: new Date(start + ms).toISOString() } });
+    for (const key of ["plan","receiver","baseline","approval"]) {
+      ms = 0;
+      const clock = make({ plan: start + 2000000, [key]: start + 900000 });
+      const { challenge } = clock.event(pause, 0);
+      ms = 900000;
+      assert.equal(clock.stop(), key + "_expired");
+      assert.throws(() => clock.event(resume(challenge, 1)), /expired/u);
+    }
+    ms = 0;
+    const late = make({ plan: start + 1200000 });
+    const hold = late.event(pause, 0);
+    ms = 610000;
+    assert.throws(() => late.event(resume(hold.challenge, 1)), /renew_plan_and_reapprove/u);
+    const update = make({ approval: start + ms + 800000 });
+    const waiting = update.event(pause, 0);
+    ms += 100000;
+    assert.throws(() => update.event(resume(waiting.challenge, 750)), /renew_follow_up_approval/u);
+    assert.equal(make({}).view(0, 0).timeWindow.limiting, "active");
+    const elapsed = make({});
+    elapsed.event(pause, 0);
+    ms += 3500000;
+    assert.equal(elapsed.view(0, 0).timeWindow.limiting, "elapsed");
+  });
+  await test("resource clock distinguishes approval, idle, service failure, limits and tampering", async f => {
+    const policy = "docs/SECURITY_ASSURANCE.json";
+    put(f.target, policy, { ...f.make().policy, auditResources: { fullSeconds: 7200, fullCalls: 128,
+      maxWaitSeconds: 86400, maxElapsedSeconds: 93600, checkAfterSeconds: 900, finishReserveSeconds: 120 } });
+    const plan = f.make(), budget = plan.auditBudget;
+    assert.equal(preflight(plan).maxAgentInvocations, 128);
+    assert.equal(budget.maxSeconds, 7200);
+    assert.equal(preflight(plan).osvMaxSeconds, 900);
+    assert.equal(f.make({ scopes: ["src"] }).auditBudget.maxAgentInvocations, 32);
+    assert.equal(f.make({ scopes: ["src"] }).auditBudget.maxSeconds, 900);
+    const start = Date.now();
+    let ms = 0, state = digest("snapshot");
+    const clock = () => resourceClock(budget, reason => { throw Error(reason); }, () => state, d => d,
+      { mono: () => ms, wall: () => start + ms });
+    const pause = { event: "pause", reason: "operator review", scope: "test authorization", stopped: true };
+    const resume = challenge => ({ event: "resume", decision: { approved: true, owner: "owner", reference: "ref",
+      challenge, decidedAt: new Date(start + ms).toISOString() } });
+    ms = 3600000;
+    const meter = clock();
+    assert.equal(meter.active(), 0);
+    ms += 601000;
+    assert.equal(meter.view(1, 0).estimateStatus, "record_overrun");
+    ms += 300000;
+    assert.equal(meter.view(1, 0).estimateStatus, "reassess");
+    assert(meter.view(1, 0).checkPending);
+    assert.equal(meter.view(1, 0).tokens, null);
+    assert.equal(meter.view(1, 0).remainingQuota, null);
+    assert.throws(() => meter.event(pause, 1), /unsafe_pause/u);
+    const { challenge } = meter.event(pause, 0);
+    ms += 7200000;
+    assert.equal(meter.active(), 901000);
+    meter.event(resume(challenge), 0);
+    const run = { resources: meter.record(), attempts: [], elapsedMs: meter.total(), completedAt: new Date(start + ms).toISOString() };
+    assert.equal(verifiedWait(run, start + 3600000, budget, assert.fail), 7200000);
+    assert.throws(() => verifiedWait({ ...run, resources: { ...run.resources, waitMs: 1 } }, start + 3600000, budget, assert.fail));
+    assert.throws(() => verifiedWait({ ...run, attempts: [{ startedAt: new Date(start).toISOString(), endedAt: run.completedAt }] },
+      start + 3600000, budget, assert.fail));
+    for (const reason of ["429", "quota", "RESOURCE_EXHAUSTED", "network", "parent_lost", "agent_failed"])
+      assert.throws(() => clock().event({ event: "service", reason }), /service_/u);
+    const limited = resourceClock({ ...budget, controls: { ...budget.controls, maxTokens: 100 } },
+      assert.fail, () => state, d => d, { mono: () => ms, wall: () => start + ms });
+    assert.equal(limited.event({ event: "metrics", tokens: 75, remainingQuota: 10 }).tokens, 75);
+    assert.throws(() => limited.event({ event: "metrics", tokens: 101 }), /tokens/u);
+    const held = clock(), id = held.event(pause, 0).challenge;
+    assert.throws(() => held.event(launch("bad")), /work_during_wait/u);
+    assert.throws(() => held.event({ event: "resume", decision: { approved: false } }), /approval_denied/u);
+    state = digest("changed");
+    assert.throws(() => held.event(resume(id)), /changed_during_wait/u);
+    ms += 6200000;
+    assert.equal(meter.view(12, 0).preserveEvidence, true);
+    assert.equal(meter.stop(), null);
+    ms += 86400001;
+    assert.equal(held.stop(), "approval_expired");
+    assert.equal(meter.stop(), "time");
+  });
+  await test("resource control: parent handles live approval with no active agents and keeps the run importable", async f => {
+    const initial = await setupRun(f);
+    put(f.target, "docs/SECURITY_ASSURANCE.json", { ...initial.policy, auditResources: { maxWaitSeconds: 120 } });
+    fixtureGit(f.target, "commit", "-qam", "limits");
+    const plan = f.make({ estimate: initial.auditBudget.estimate }), request = preflight(plan);
+    const save = (n, v) => put(f.outputRoot, n, v);
+    const args = ["start-audit", "--plan", save("plan", plan), "--approve-plan", plan.integrity,
+      "--expected-commit", plan.sourceIdentity.commit, "--request", save("request", request),
+      "--authorization", save("auth", authorization(plan, request))];
+    const child = spawn(process.execPath, [gateCli, ...args, "--directory", "live"]);
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const next = async () => JSON.parse((await lines.next()).value);
+    const send = async row => { child.stdin.write(JSON.stringify(row) + "\n"); return next(); };
+    try {
+      assert.equal((await next()).status, "started");
+      const { challenge } = await send({ event: "pause", stopped: true, scope: "approval", reason: "test" });
+      save("approval", { challenge, approved: true, decidedAt: new Date().toISOString(), owner: plan.policy.owner, reference: "owner" });
+      assert((await send({ event: "resume", decision: "approval" })).resumed);
+      for (const row of [launch("1"), launch("2"), end("1"), end("2")]) assert((await send(row)).accepted);
+      const source = cfReport(f, plan), root = path.join(f.outputRoot, "live");
+      for (const name of fs.readdirSync(source)) if (name !== "run-metadata.json") fs.copyFileSync(path.join(source, name), path.join(root, name));
+      const done = await send({ event: "finish", generateMetadata: true, target_execution_performed: false,
+        execution_policy: "sandboxed-source-and-local-only" });
+      assert.equal(done.status, "complete");
+      assert.equal(importCloudflare(plan, root, plan.integrity, done.runDigest).state, "complete");
+    } finally { child.stdin.end(); }
+    for (const [directory, events, reason] of [["service", [{ event: "service", reason: "429" }], "service_429"],
+      ["lost", [launch("lost")], "input_closed"], ["forged", [{ event: "finish", waitMs: 10 }], "invalid_finish"],
+      ["money", [launch("one"), { ...end("one"), costYen: null }], "invalid_attempt_end"]]) {
+      const command = spawnSync(process.execPath, [gateCli, ...args, "--directory", directory], { input: events.map(e => JSON.stringify(e) + "\n").join("") });
+      assert.equal(command.status, 2);
+      const stopped = json(path.join(f.outputRoot, directory, "audit-run.json"));
+      assert.equal(stopped.status, "incomplete");
+      assert.equal(stopped.stopReason, reason);
+    }
+  });
+  await test("596 files, shallow original, 1616 seconds and 28 calls: separate budget covers 46 changes in a second checkout", async f => {
+    const policy = "docs/SECURITY_ASSURANCE.json";
+    put(f.target, policy, { ...f.make().policy, codeAuditMaxSeconds: 1800 });
+    const size = snapshot(f.target, ["."]).entries.length;
+    for (let i = 0; i < 596 - size; i++) put(f.target, "src/file" + i, "v1");
+    const initial = await setupRun(f);
+    fixtureGit(f.target, "commit", "--allow-empty", "-qm", "base");
+    const clone = (name, shallow = false) => {
+      const target = path.join(f.outputRoot, name);
+      fixtureGit(f.target, "clone", "-q", "--no-local", ...(shallow ? ["--depth", "1"] : []), f.target, target);
+      return target;
+    };
+    const originalTarget = clone("shallow", true), candidate = clone("candidate");
+    assert(fs.existsSync(path.join(originalTarget, ".git/shallow")));
+    const outputRoot = fs.mkdtempSync(path.join(f.outputRoot, "old-"));
+    const estimate = { ...initial.auditBudget.estimate, seconds: 1600, agentInvocations: 24 };
+    const createdAt = new Date(Date.now() - 1700000).toISOString();
+    const old = seal({ ...f.make({ target: originalTarget, outputRoot, estimate, auditRole: "receive-static", capabilities: {} }), createdAt });
+    const request = preflight(old);
+    const exec = seal({ ...f.make({ request, estimate: null, outputRoot }), createdAt });
+    const findings = Array.from({ length: 7 }, (_, i) => ({ fingerprint: "F" + i,
+      verdict: i === 6 ? "needs_validation" : "confirmed", severity: { overall_severity: "low" } }));
+    const fixture = runFixture(f, exec, request, findings);
+    const { root } = fixture;
+    const ticket = seal({ ...fixture.ticket, startedAt: new Date(Date.parse(fixture.run.completedAt) - 1616043).toISOString() });
+    const run = seal({ ...fixture.run, ticketDigest: ticket.integrity, elapsedMs: 1616043,
+      attempts: Array.from({ length: 28 }, (_, i) => ({ ...fixture.run.attempts[i % 2], id: "try-" + i })) });
+    put(root, "audit-ticket.json", ticket);
+    put(root, "audit-run.json", run);
+    put(root, "run-metadata.json", staticMetadata(exec, ticket, run));
+    await installProvider(old, "cloudflare", old.integrity, f.fetch);
+    const result = importCloudflare(old, root, old.integrity, run.integrity);
+    assert.equal(result.usage.seconds, 1616.043);
+    assert.equal(old.sourceEntries.length, 596);
+    const P = fs.mkdtempSync(path.join(f.outputRoot, "private-"));
+    const save = (n, data) => put(P, n, data);
+    save("old", old);
+    save("accepted", result);
+    const base = { plan: "old", result: "accepted", runDigest: run.integrity };
+    save("base", base);
+    for (let i = 0; i < 32; i++) put(candidate, "src/file" + i, "v2");
+    for (let i = 0; i < 13; i++) put(candidate, "test/" + i, "new");
+    put(candidate, policy, { ...old.policy, auditResources: { fullSeconds: 7200, fullCalls: 128, followUpSeconds: 900, followUpCalls: 16 } });
+    const commit = () => { fixtureGit(candidate, "add", "."); fixtureGit(candidate, "commit", "-qm", "candidate"); };
+    commit();
+    const make = (target = candidate) => f.make({ target, outputRoot: P, estimate, auditRole: "receive-static", capabilities: {} });
+    const plan = make();
+    save("plan", plan);
+    const preview = (p = plan, b = "base", budget) => inspectStatic(p, b, undefined, [], new Date(), budget);
+    const first = preview();
+    assert.deepEqual(first.reasons, ["supplement_required"], JSON.stringify(first.reasons));
+    const { delta, resources } = first;
+    assert.equal(delta.files.filter(e => e.kind === "tracked").length, 33);
+    assert.equal(delta.files.filter(e => e.kind === "added").length, 13);
+    assert.equal(first.findingIds.length, 7);
+    assert.deepEqual(resources.available.shared, { seconds: 183, agentInvocations: 4, additionalCostYen: 0 });
+    assert.equal(resources.canStart, false);
+    const limits = { seconds: 600, agentInvocations: 8, additionalCostYen: 0 };
+    const authorize = (view, changes = {}) => {
+      save("approval", { approved: true, mode: "separate", purpose: "review 46 files", reference: "owner consent",
+        owner: plan.policy.owner, previous: view.resources.previous, deltaDigest: view.delta.deltaDigest, estimate: limits,
+        limits, approvedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 3600000).toISOString(), ...changes });
+    };
+    for (const change of [{ mode: "shared" }, { approved: false }, { previous: "wrong" },
+      ...[{ seconds: 901 }, { agentInvocations: 17 }, { additionalCostYen: 1 }].map(row => ({ limits: { ...limits, ...row } }))]) {
+      authorize(first, change);
+      assert.equal(preview(plan, "base", "approval").resources.canStart, false);
+    }
+    const created = Date.parse(plan.createdAt);
+    const nearExpiry = new Date(created + 86400000 - 300000);
+    const estimate15 = { ...limits, seconds: 900 };
+    authorize(first, { estimate: estimate15, limits: estimate15, expiresAt: new Date(created + 2 * 86400000).toISOString() });
+    const late = inspectStatic(plan, "base", undefined, [], nearExpiry, "approval").resources;
+    assert.equal(late.canStart, false);
+    assert.equal(late.action, "renew_plan_and_reapprove");
+    assert.equal(late.timeWindow.remainingMs, 300000);
+    assert.equal(late.timeWindow.requiredMs, 900000);
+    authorize(first, { expiresAt: new Date(created + 300000).toISOString() });
+    assert.equal(preview(plan, "base", "approval").resources.action, "renew_follow_up_approval");
+    authorize(first);
+    assert.equal(preview(plan, "base", "approval").resources.canStart, true);
+    const ref = (name, data) => ({ path: name, sha256: digest(readFile(save(name, data))) });
+    const execute = async (n, view, newFindings) => {
+      const directory = "round-" + n;
+      const child = spawn(process.execPath, [gateCli, "start-followup", "--plan", path.join(P, "plan"), "--approve-plan", plan.integrity,
+        "--static-base", "base", "--budget", "approval", "--directory", directory]);
+      const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      const next = async () => JSON.parse((await lines.next()).value);
+      const send = async row => { child.stdin.write(JSON.stringify(row) + "\n"); return next(); };
+      try {
+        assert.equal((await next()).status, "started");
+        assert((await send(launch("x"))).accepted);
+        const reviewer = "agent-x", developer = "developer", receiver = "receiver", deltaDigest = delta.deltaDigest;
+        const common = { reviewer, independent: true, impact: "all callers checked", completedAt: new Date().toISOString() };
+        const shared = { deltaDigest, passed: true, affected: [...delta.files.map(r => r.path), "src/api.js"] };
+        const verification = ref(directory + "/review.json", { ...common, ...shared, developer, receiver, gaps: [],
+          independence: ref(directory + "/independence", { deltaDigest, developer, receiver, reviewer, basis: "separate session" }),
+          results: "reviewed", newFindings, resolutions: view.findingIds.map(id => ({ id, path: "src/file1", resolved: true, results: "verified" })) });
+        const regression = ref(directory + "/tests.json", { ...shared, results: "tests passed" });
+        assert((await send(end("x"))).accepted);
+        const done = await send({ event: "finish" });
+        assert.equal(done.status, "complete", JSON.stringify(done));
+        const run = { path: directory + "/follow-up-run.json", runDigest: done.runDigest };
+        const supplement = { ...delta, ...common, verification, regression, noGaps: true, run };
+        save("decision", { supplement });
+        const checked = inspectStatic(plan, "base", "decision");
+        if (n === 1) assert(checked.reasons.includes("unresolved_finding"));
+        else {
+          assert.deepEqual(checked.reasons, ["owner_decision"]);
+          const statement = { digest: checked.approvalDigest, owner: plan.policy.owner, accept: true, reason: "approved",
+            decidedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 3600000).toISOString() };
+          save("decision", { supplement, approval: { ...statement, confirmation: ref("confirmation", statement) } });
+        }
+        return run;
+      } finally { child.stdin.end(); }
+    };
+    const prior = await execute(1, first, [{ id: "later", severity: "low", path: "src/file1", resolved: false }]);
+    const history = { ...base, history: [{ ...prior, plan: "plan" }], historyHead: prior.runDigest };
+    save("base", history);
+    const previousRun = json(path.join(P, prior.path));
+    const originalAttempt = previousRun.attempts[0];
+    for (const change of [
+      { elapsedMs: 601000 }, { attempts: Array.from({ length: 9 }, (_, i) => ({ ...originalAttempt, id: String(i) })) },
+      { attempts: [{ ...originalAttempt, costYen: 1 }] }, { status: "incomplete" },
+    ]) {
+      const invalid = seal({ ...previousRun, ...change });
+      save(prior.path, invalid);
+      save("base", { ...history, history: [{ ...prior, plan: "plan", runDigest: invalid.integrity }], historyHead: invalid.integrity });
+      assert.deepEqual(preview().reasons, ["invalid_follow_up_history"]);
+    }
+    save(prior.path, previousRun);
+    save("base", history);
+    const second = preview();
+    assert(second.findingIds.includes("later"));
+    assert.equal(second.resources.cumulative.agentInvocations, 29);
+    assert.equal(preview(plan, "base", "approval").resources.canStart, false);
+    authorize(second);
+    await execute(2, second, []);
+    const gate = evaluate(plan, { staticBase: "base", supplement: "decision", osv: noDependencies(plan, "fixture", plan.integrity) });
+    assert.equal(gate.state, "READY", JSON.stringify(gate));
+    assert.equal(gate.staticAudit.usage.agentInvocations, 30);
+    assert.equal(first.resources.expiresAt, second.resources.expiresAt);
+    assert.equal(snapshot(originalTarget, ["."]).fingerprint, old.sourceFingerprint);
+    save("base", { ...history, historyHead: digest("wrong") });
+    assert.deepEqual(preview().reasons, ["invalid_follow_up_history"]);
+    save("base", base);
+    assert.equal(preview(plan, "base", "approval").resources.canStart, false);
+    const over = seal({ ...result, usage: { ...result.usage, seconds: 1801 } });
+    save("accepted", over);
+    assert.deepEqual(preview().reasons, ["invalid_original"]);
+    save("accepted", result);
+    const { sourceEntries, ...missing } = old;
+    save("old", seal(missing));
+    assert.deepEqual(preview().reasons, ["restore_original_inventory"]);
+    save("old", old);
+    put(candidate, policy, { ...plan.policy, owner: "other" });
+    assert.deepEqual(preview(make()).reasons, ["incompatible_policy_or_tools"]);
+    put(candidate, policy, plan.policy);
+    const shallow = path.join(f.outputRoot, "insufficient");
+    fixtureGit(candidate, "clone", "--no-local", "--depth", "1", "-q", candidate, shallow);
+    assert.equal(preview(make(shallow)).delta.reason, "restore_original_commit");
+    fixtureGit(shallow, "fetch", "-q", "--unshallow");
+    assert.equal(preview(make(shallow)).delta.state, "supplementable");
+    put(candidate, "undeclared", "output");
+    assert.equal(preview(make()).delta.reason, "unknown_origin");
+    fs.unlinkSync(path.join(candidate, "undeclared"));
+    fs.chmodSync(path.join(candidate, "src/file1"), 0o755);
+    assert.equal(preview(make()).delta.reason, "mode_changed");
+    fs.chmodSync(path.join(candidate, "src/file1"), 0o644);
+    fixtureGit(candidate, "mv", "src/file1", "src/renamed");
+    commit();
+    assert.equal(preview(make()).delta.state, "full_review");
+    fixtureGit(candidate, "checkout", "--orphan", "unrelated");
+    commit();
+    assert.equal(preview(make()).delta.reason, "unrelated_history");
+  });
+  await test("planned external-static: accepted baseline plus independent fix review reaches READY only for the bound release", async f => {
+    put(f.target, "src/caller.js", 'export { get } from "./api.js";');
+    put(f.target, "package-lock.json", "{}");
+    const { estimate } = (await setupRun(f)).auditBudget;
+    const receiver = () => f.make({ estimate, auditRole: "receive-static", capabilities: {} });
+    const old = receiver(), request = preflight(old);
+    const target = path.join(f.outputRoot, "clone");
+    fixtureGit(f.target, "clone", "-q", "--no-local", f.target, target);
+    const exec = f.make({ target, request, estimate: null, outputRoot: fs.mkdtempSync(path.join(f.outputRoot, "run-")) });
+    await installProvider(exec, "cloudflare", exec.integrity, f.fetch);
+    const { root, ticket, run } = runFixture(f, exec, request, [
+      { fingerprint: "F1", verdict: "confirmed", severity: { overall_severity: "high" } },
+      { fingerprint: "F2", verdict: "needs_validation" },
+    ]);
+    put(root, "run-metadata.json", staticMetadata(exec, ticket, run));
+    const original = importCloudflare(old, root, old.integrity, run.integrity);
+    assert.equal(evaluate(old, { cloudflare: original, osv: evidenceResult(f, old, "osv") }).state, "BLOCKED");
+    const save = (name, data) => put(f.outputRoot, name, data);
+    save("old", old);
+    save("accepted", original);
+    save("base", { plan: "old", result: "accepted", runDigest: run.integrity });
+    const commit = () => { fixtureGit(f.target, "add", "-A", "src/api.js", "test.js"); fixtureGit(f.target, "commit", "-qm", "fix"); };
+    put(f.target, "src/api.js", "export const get = () => null;");
+    put(f.target, "test.js", 'import { get } from "./src/caller.js"; import assert from "node:assert/strict"; assert.equal(get({}, {}), null);');
+    const regressionRun = spawnSync(process.execPath, ["test.js"], { cwd: f.target });
+    assert.equal(regressionRun.status, 0);
+    commit();
+    const plan = receiver();
+    await installProvider(plan, "osv", plan.integrity, f.fetch);
+    const dir = fs.mkdtempSync(path.join(f.outputRoot, "osv-"));
+    put(dir, "osv.json", rawOsv(f.target));
+    put(dir, "osv-context.json", { planDigest: plan.integrity, network: plan.network, databaseAt: new Date().toISOString(),
+      exitCode: 0, inputs: plan.inputs, toolVersion: f.osv.version, toolDigest: f.osv.assets[0].sha256 });
+    const runs = { staticBase: "base", osv: importOsv(plan, dir, plan.integrity) };
+    const preview = inspectStatic(plan, "base");
+    assert.deepEqual(preview.reasons, ["supplement_required"]);
+    assert.deepEqual(preview.findingIds, ["F1", "F2"]);
+    assert.equal(evaluate(plan, runs).state, "BLOCKED");
+    const ref = (path, data) => ({ path, sha256: digest(readFile(save(path, data))) });
+    const { delta } = preview;
+    const limits = { seconds: 20, agentInvocations: 2, additionalCostYen: 0 };
+    function authorize(view, mode = "shared", cap = limits) {
+      return { mode, approved: true, reference: "private consent", purpose: "verify fixes", owner: plan.policy.owner,
+        previous: view.resources.previous, deltaDigest: view.delta.deltaDigest, approvedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3600000).toISOString(), limits: cap, estimate: cap };
+    }
+    const auth = authorize(preview);
+    save("budget", auth);
+    const inspectBudget = (p = plan, base = "base") => inspectStatic(p, base, undefined, [], new Date(), "budget");
+    const planned = inspectBudget();
+    assert.equal(planned.resources.canStart, true, JSON.stringify(planned));
+    const measured = (view, reviewer, at, supplement, findings, change = {}) => seal({
+      kind: "static-follow-up-v1", runId: "test-round", planDigest: view.planDigest ?? plan.integrity, original: original.integrity,
+      deltaDigest: view.delta.deltaDigest, authorization: view.resources.authorization, budget: view.resources.budget,
+      startedAt: at, completedAt: at, elapsedMs: 1, resources: { waitMs: 0, waits: [], tokens: null },
+      attempts: [{ id: "a", agentId: reviewer, outcome: "success", startedAt: at, endedAt: at, costYen: 0 }],
+      status: "complete", stopReason: null, reviewer, verification: supplement.verification.sha256,
+      regression: supplement.regression.sha256, findingIds: findings.map(f => f.id), ...change });
+    const common = { reviewer: "independent", completedAt: new Date().toISOString(), impact: "checked callers", independent: true };
+    const shared = { deltaDigest: delta.deltaDigest, affected: ["src/api.js", "test.js", "src/caller.js"], passed: true };
+    const verification = { ...common, ...shared, results: "checked both fixes", gaps: [], developer: "dev", receiver: "intake",
+      independence: ref("sessions", { deltaDigest: delta.deltaDigest, reviewer: common.reviewer, developer: "dev", receiver: "intake", basis: "separate session" }), usage: { seconds: 1, agentInvocations: 1, additionalCostYen: 0 },
+      resolutions: preview.findingIds.map(id => ({ id, resolved: true, path: "src/api.js", results: "checked fix" })), newFindings: [] };
+    const regression = { ...shared, results: "node test.js exit " + regressionRun.status };
+    runs.supplement = "decision";
+    function prepare(changes = {}, tests = {}, override = {}) {
+      const supplement = { ...delta, ...common, noGaps: true, verification: ref("review", { ...verification, ...changes }),
+        regression: ref("tests", { ...regression, ...tests }) };
+      const measurement = measured(planned, common.reviewer, common.completedAt, supplement, changes.newFindings ?? []);
+      save("follow-up-" + original.integrity + ".json", { directory: "synthetic", runId: measurement.runId });
+      const keys = ["kind", "runId", "planDigest", "original", "deltaDigest", "authorization", "budget", "startedAt"];
+      save("synthetic/follow-up-ticket.json", seal(Object.fromEntries(keys.map(k => [k, measurement[k]]))));
+      save("synthetic/review.json", { ...verification, ...changes });
+      save("synthetic/tests.json", { ...regression, ...tests });
+      save("synthetic/follow-up-run.json", measurement);
+      supplement.run = { path: "synthetic/follow-up-run.json", runDigest: measurement.integrity };
+      save("decision", { supplement });
+      const { approvalDigest } = inspectStatic(plan, "base", "decision");
+      const statement = { digest: approvalDigest, owner: plan.policy.owner, accept: true,
+        reason: "checked originals", decidedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3600000).toISOString(), ...override };
+      save("decision", { supplement, approval: { ...statement, confirmation: ref("owner", statement) } });
+      return evaluate(plan, runs);
+    }
+    const inspect = spawnSync(process.execPath, [gateCli, "inspect-static", "--plan", save("fixed.json", plan), "--static-base", "base"], { encoding: "utf8" });
+    assert.equal(inspect.status, 0, inspect.stderr);
+    assert.deepEqual(JSON.parse(inspect.stdout), preview);
+    assert.equal(prepare({ usage: { ...verification.usage, seconds: 999999 } }).state, "BLOCKED");
+    assert.equal(prepare({ usage: { ...verification.usage, agentInvocations: 32 } }).state, "BLOCKED");
+    assert.equal(prepare({ resolutions: [verification.resolutions[0], verification.resolutions[0]] }).state, "BLOCKED");
+    assert.equal(prepare({ resolutions: [{ ...verification.resolutions[0], resolved:false }, verification.resolutions[1]] }).state, "BLOCKED");
+    assert.equal(prepare({}, { deltaDigest: "other" }).state, "BLOCKED");
+    assert.equal(prepare({}, { affected: shared.affected.slice(1) }).state, "BLOCKED");
+    assert.equal(prepare({}, {}, { expiresAt: new Date(Date.now() + 800 * 3600000).toISOString() }).state, "BLOCKED");
+    save("bad", { plan: "old", result: "accepted", runDigest: digest("other") });
+    assert.equal(evaluate(plan, { ...runs, staticBase: "bad" }).state, "BLOCKED");
+    assert.equal(evaluate(plan, { ...runs, supplement: "missing" }).state, "BLOCKED");
+    assert.equal(evaluate(plan, { ...runs, osv: evidenceResult(f, old, "osv") }).state, "BLOCKED");
+    const ready = prepare();
+    assert.equal(ready.state, "READY", JSON.stringify(ready));
+    const cli = spawnSync(process.execPath, [gateCli, "gate", "--plan", save("plan", plan), "--static-base", "base",
+      "--supplement", "decision", "--osv-result", save("osv", runs.osv)], { encoding: "utf8" });
+    assert.equal(cli.status, 0, cli.stderr || cli.stdout);
+    assert.equal(JSON.parse(cli.stdout).state, "READY");
+    for (const changes of [{ developer: common.reviewer }, { receiver: common.reviewer }, { independent: false },
+      { resolutions: [] }, { resolutions: verification.resolutions.slice(1) }, { newFindings: [{ id: "F3" }] },
+      { usage: { ...verification.usage, additionalCostYen: 1 } }, { gaps: ["unreviewed"] }, { independence: null }])
+      assert.equal(prepare(changes).state, "BLOCKED");
+    for (const affected of [["src/api.js", "test.js"], shared.affected.slice(1)])
+      assert.equal(prepare({ affected }, { affected }).state, "BLOCKED");
+    assert.equal(prepare({ newFindings: [{ id: "F3", severity: "high", path: "src/api.js", resolved: true,
+      results: "verified on fixed commit", evidence: ref("F3", "independent retest") }] }).state, "READY");
+    assert.equal(prepare({}, { passed: false }).state, "BLOCKED");
+    assert.equal(prepare({}, {}, { expiresAt: new Date(Date.now() - 1000).toISOString() }).state, "BLOCKED");
+    assert.equal(prepare({}, {}, { owner: "other" }).state, "BLOCKED");
+    assert.equal(prepare({}, {}, { digest: "other" }).state, "BLOCKED");
+    prepare();
+    assert.equal(evaluate(plan, { ...runs, osv: undefined }).state, "BLOCKED");
+    assert.equal(evaluate(plan, { ...runs, cloudflare: original }).state, "BLOCKED");
+    assert.deepEqual(inspectStatic(plan, "base", "decision", [], new Date(Date.now() + 800 * 3600000)).reasons, ["stale_baseline"]);
+    save("owner", { accept: true });
+    assert.equal(evaluate(plan, runs).state, "BLOCKED");
+    prepare();
+    save("tests", "changed");
+    assert.equal(evaluate(plan, runs).state, "BLOCKED");
+    prepare();
+    assert.deepEqual(json(path.join(f.outputRoot, "accepted")), original);
+    put(f.target, "src/api.js", "second fix");
+    assert.throws(() => evaluate(plan, runs), /Stale/u);
+    commit();
+    assert.equal(inspectStatic(receiver(), "base", "decision").state, "BLOCKED");
+    fs.unlinkSync(path.join(f.target, "test.js"));
+    fs.unlinkSync(path.join(f.target, "src/api.js"));
+    commit();
+    assert.deepEqual(inspectStatic(receiver(), "base").reasons, ["full_review_required"]);
+    put(root, "REPORT.md", "tampered");
+    assert.deepEqual(inspectStatic(receiver(), "base").reasons, ["invalid_original"]);
   });
   await test("receiver without execution capabilities imports only its own static request", async f => {
     const estimate = (await setupRun(f)).auditBudget.estimate;

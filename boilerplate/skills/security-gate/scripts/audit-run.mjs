@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { deadlines, resourceClock, timeWindow, verifiedWait } from "./resource-control.mjs";
 import { WorkflowError, checkSeal, digest, fail, installed, installGroups, localChanges, preflight, readFile, relative, requireApproval, safePath, seal, writeExclusive } from "./security-lib.mjs";
 
 export const contentNames = ["architecture.md", "coverage-ledger.json", "findings.json", "REPORT.md", "FINDINGS-DETAIL.md", "NEEDS-VALIDATION.md"];
@@ -55,7 +56,9 @@ export function readiness(plan, request, external = false) {
   const receiving = plan.auditRole === "receive-static";
   const actor = receiving ? "receiver" : "executor";
   const need = (owner, action) => issues.push({ owner, action });
-  if (Date.now() - Date.parse(plan.createdAt) > 24 * 3600000) need(actor, "renew_expired_plan");
+  const timing = plan.auditBudget ? timeWindow(plan.auditBudget, deadlines(plan), Date.now()) : null;
+  if (timing && !timing.fits) need(actor, timing.action);
+  if (plan.auditRole === "execute-static" && !plan.requestExpiresAt) need("receiver", "renew_receiver_request_and_replan");
   if (!local.sourceIdentity?.commit) need(actor, "pin_git_commit");
   if (!plan.auditBudget?.estimate || plan.auditRunVersion !== 1) need("coordinator", "create_estimated_plan");
   if (!receiving && !local.independentAgents) need(actor, "verify_independent_sessions");
@@ -86,7 +89,8 @@ export function readiness(plan, request, external = false) {
       }
     }
   } else if (request) need("executor", "plan_from_receiver_request");
-  return { advisoryOnly: true, role: plan.auditRole ?? "combined", issues, comparison,
+  return { advisoryOnly: true, timeWindow: timing, budget: plan.auditBudget, approvalRequired: true,
+    role: plan.auditRole ?? "combined", issues, comparison,
     externalReady: delegated && issues.length === 0,
     next: issues.length ? "resolve_issues" : receiving ? "review_and_share_preflight" : "verify_authorization_before_start" };
 }
@@ -111,13 +115,20 @@ export function startAudit(plan, approval, expectedCommit, request, authorizatio
       !["static", "sandbox"].includes(authorization.mode)) fail("missing_authorization_or_capability_evidence");
   if (authorization.mode === "sandbox" && (!local.sandbox || !label(authorization.sandboxRef) ||
       request.integrity !== local.integrity)) fail("sandbox_capability_required");
+  if (delegated && (!plan.requestExpiresAt || request.planExpiresAt !== plan.requestExpiresAt)) fail("renew_receiver_request_and_replan");
+  const timing = timeWindow(plan.auditBudget, deadlines(plan), Date.now());
+  if (!timing.fits) fail(timing.action);
   const start = process.hrtime.bigint();
   const ticket = seal({ kind: "audit-ticket-v1", runId: crypto.randomUUID(), expectedCommit,
     sourceFingerprint: local.sourceFingerprint, planDigest: local.planDigest, preflightDigest: local.integrity,
     requestDigest: request.integrity, authorizationDigest: digest(authorization), mode: authorization.mode,
     coordinatorId: authorization.coordinatorId, startedAt: new Date().toISOString() });
   const budget = plan.auditBudget;
-  const tracker = trackAttempts(budget, start);
+  const tracker = trackAttempts(budget, start, plan, () => {
+    requireApproval(plan, approval);
+    if (installed(plan.target, plan.surface, plan.providers.cloudflare.lock) !== "ready") fail("tool_changed");
+    return preflight(plan).integrity;
+  });
   const { attempts, elapsed, progress, canFinish } = tracker;
   let closed = false;
   function event(row) {
@@ -127,6 +138,7 @@ export function startAudit(plan, approval, expectedCommit, request, authorizatio
   function finish(root, stopReason = null) {
     if (closed) fail("run_closed");
     closed = true;
+    stopReason ??= tracker.stopReason();
     let contentDigest = null, endPreflight = null;
     const pending = ["validate_reports", "recheck_source"];
     if (!stopReason && elapsed() > budget.maxSeconds * 1000) stopReason = "time";
@@ -146,23 +158,55 @@ export function startAudit(plan, approval, expectedCommit, request, authorizatio
         }
       }
     } catch { stopReason ??= "report_or_source_unavailable"; }
-    const completedAt = new Date().toISOString(), elapsedMs = elapsed();
+    const completedAt = new Date().toISOString(), elapsedMs = tracker.time.total();
+    stopReason ??= tracker.stopReason();
     if (tracker.committed > budget.estimate.approvedAdditionalCostYen) stopReason ??= "cost";
-    if (elapsedMs > budget.maxSeconds * 1000 || utc(completedAt) - utc(ticket.startedAt) > budget.maxSeconds * 1000) stopReason = "time";
+    if (Math.max(elapsedMs, utc(completedAt) - utc(ticket.startedAt)) - tracker.time.record().waitMs > budget.maxSeconds * 1000) stopReason ??= "time";
     if (Math.abs(utc(completedAt) - utc(ticket.startedAt) - elapsedMs) > 1000) stopReason ??= "clock";
     if (!attempts.length || attempts.some(a => !a.endedAt)) stopReason ??= "unfinished_attempt";
     if (!separated(attempts, ticket)) stopReason ??= "independence_unverified";
     return seal({ kind: "audit-run-v1", ticketDigest: ticket.integrity, completedAt, elapsedMs, attempts,
-      contentDigest, endPreflight, pending, status: stopReason ? "incomplete" : "complete", stopReason });
+      resources: tracker.time.record(), contentDigest, endPreflight, pending, status: stopReason ? "incomplete" : "complete", stopReason });
   }
-  return { local, ticket, event, finish, canFinish, progress };
+  return { local, ticket, event, finish, canFinish, progress, tracker };
 }
 
-function trackAttempts(budget, start) {
+function trackAttempts(budget, start, plan, validate, limits = plan ? deadlines(plan) : {}) {
+  let root;
+  let pausedFiles;
+  function inventory() {
+    return digest(fs.readdirSync(root).sort().map(name => {
+      const st = fs.lstatSync(safePath(root, name));
+      if (!st.isFile()) fail("unsafe_checkpoint");
+      return [name, st.size, st.ctimeMs, st.mtimeMs];
+    }));
+  }
+  function unchanged() {
+    try { return pausedFiles === inventory(); } catch { return false; }
+  }
+  function checkpoint() {
+    if (!root) fail("missing_checkpoint");
+    const before = inventory();
+    const files = fs.readdirSync(root).sort().map(name => [name, digest(readFile(safePath(root, name)))]);
+    const binding = validate();
+    if (before !== inventory()) fail("unstable_checkpoint");
+    pausedFiles = before;
+    return digest([binding, files, before]);
+  }
+  function approve(name) {
+    const decision = JSON.parse(readFile(safePath(plan.outputRoot, name)));
+    if (!label(plan.policy.owner) || decision.owner !== plan.policy.owner) fail("wrong_owner");
+    return decision;
+  }
+  const time = resourceClock(budget, fail, checkpoint, approve, {
+    wall: () => Date.now(), mono: () => Number(process.hrtime.bigint() - start) / 1e6,
+  }, limits);
   const attempts = [], byId = new Map(), pending = new Set();
   let committed = 0, lastAccepted = null;
-  const elapsed = () => Number(process.hrtime.bigint() - start) / 1e6;
+  const elapsed = time.active;
   function event(row) {
+    const resource = time.event(row, pending.size);
+    if (resource) return { ...resource, ...time.view(attempts.length, committed) };
     const now = new Date().toISOString();
     if (!label(row?.id)) fail("invalid_attempt_id");
     const found = byId.get(row.id);
@@ -171,7 +215,13 @@ function trackAttempts(budget, start) {
           !money(row.reserveYen) || !Number.isFinite(row.reserveSeconds) || row.reserveSeconds <= 0) fail("invalid_reservation");
       if (attempts.length >= budget.maxAgentInvocations) fail("calls");
       if (committed + row.reserveYen > budget.estimate.approvedAdditionalCostYen) fail("cost");
-      if (elapsed() + row.reserveSeconds * 1000 > budget.maxSeconds * 1000) fail("time");
+      if (!attempts.length && plan) {
+        const timing = time.window();
+        if (!timing.fits) fail(timing.action);
+      }
+      if ((row.reserveSeconds + time.rules.finishReserveSeconds) * 1000 > time.remaining()) fail("time");
+      if (time.rules.maxTokens && (time.tokens === null || time.tokens >= time.rules.maxTokens || pending.size ||
+          !Number.isSafeInteger(row.reserveTokens) || row.reserveTokens < 1 || time.tokens + row.reserveTokens > time.rules.maxTokens)) fail("tokens");
       committed += row.reserveYen;
       attempts.push({ id: row.id, role: row.role, retry: row.retry, startedAt: now, reserveYen: row.reserveYen });
       byId.set(row.id, attempts.at(-1));
@@ -179,21 +229,25 @@ function trackAttempts(budget, start) {
     } else if (row.event === "end") {
       if (!found || found.endedAt || !outcomes.includes(row.outcome) || !money(row.costYen) ||
           (row.outcome !== "refused" && !label(row.agentId))) fail("invalid_attempt_end");
+      if (time.rules.maxTokens) time.event({ event: "metrics", tokens: row.tokens }, pending.size);
       Object.assign(found, { endedAt: now, outcome: row.outcome, agentId: row.agentId ?? null, costYen: row.costYen });
       committed += row.costYen - found.reserveYen;
       if (committed > budget.estimate.approvedAdditionalCostYen) fail("cost");
       pending.delete(row.id);
     } else fail("unknown_event");
+    time.mark();
     lastAccepted = elapsed();
-    return { attempts: attempts.length, committedYen: committed, remainingMs: budget.maxSeconds * 1000 - elapsed() };
+    return { attempts: attempts.length, committedYen: committed, ...time.view(attempts.length, committed) };
   }
   function progress() {
     const pendingIds = [...pending];
-    return { status: "progress", ended: attempts.length - pendingIds.length, pendingIds,
+    return { status: "progress", ...time.view(attempts.length, committed), ended: attempts.length - pendingIds.length, pendingIds,
       sinceLastAcceptedMs: lastAccepted === null ? null : Math.floor(elapsed() - lastAccepted) };
   }
-  const canFinish = seconds => elapsed() + seconds * 1000 <= budget.maxSeconds * 1000;
-  return { attempts, elapsed, event, canFinish, progress, get committed() { return committed; } };
+  const canFinish = seconds => !time.waiting && seconds * 1000 <= time.remaining();
+  const stopReason = () => time.stop() ?? (time.waiting ? "approval_pending" :
+    time.rules.maxTokens && time.tokens === null ? "tokens_unknown" : null);
+  return { attempts, elapsed, event, canFinish, progress, time, unchanged, stopReason, bind: dir => { root = dir; }, get committed() { return committed; } };
 }
 
 function separated(rows, ticket) {
@@ -233,13 +287,17 @@ export function verifyAuditRun(plan, metadata, local, execution, ticket, run, tr
   const validWall = Number.isFinite(wall) && wall >= 0 && end <= Date.now() + 60000 &&
     (execution.planDigest !== plan.integrity || start >= Date.parse(plan.createdAt));
   const validMono = Number.isFinite(run.elapsedMs) && run.elapsedMs >= 0;
+  if ([local, execution].some(p => p.planExpiresAt !== undefined && !(end < utc(p.planExpiresAt)))) reasons.push("plan_expired");
   if (!validWall || !validMono) reasons.push("measurement_unverified");
   if (metadata.completed_at !== run.completedAt || (validWall && validMono && Math.abs(wall - run.elapsedMs) > 1000)) reasons.push("clock_mismatch");
-  const ms = Math.max(Number.isFinite(wall) ? wall : 0, validMono ? run.elapsedMs : 0);
+  let wait = 0;
+  try { wait = verifiedWait(run, start, plan.auditBudget, fail, plan.policy.owner); }
+  catch { reasons.push("measurement_unverified"); }
+  const ms = Math.max(Number.isFinite(wall) ? wall : 0, validMono ? run.elapsedMs : 0) - wait;
   if (ms > plan.auditBudget.maxSeconds * 1000 && !reasons.includes("budget_time")) reasons.push("budget_time");
   if ((validWall || validMono) && (!Number.isInteger(metadata.duration_seconds) ||
-      (validWall && Math.abs(metadata.duration_seconds * 1000 - wall) > 1000) ||
-      (validMono && Math.abs(metadata.duration_seconds * 1000 - run.elapsedMs) > 1000))) reasons.push("duration_mismatch");
+      (validWall && Math.abs(metadata.duration_seconds * 1000 + wait - wall) > 1000) ||
+      (validMono && Math.abs(metadata.duration_seconds * 1000 + wait - run.elapsedMs) > 1000))) reasons.push("duration_mismatch");
   const rows = run.attempts, ids = new Set();
   if (!Array.isArray(rows) || !rows.length || rows.length !== metadata.agent_invocations ||
       !Array.isArray(metadata.attempts) || rows.length !== metadata.attempts.length) reasons.push("parent_attempt_mismatch");
@@ -271,7 +329,7 @@ export function staticMetadata(plan, ticket, run) {
     target: plan.target, profile: plan.auditBudget.estimate.profile, scope_paths: plan.scopes,
     execution_policy: "sandboxed-source-and-local-only", target_execution_performed: false,
     budget: plan.auditBudget.maxAgentInvocations, agent_invocations: run.attempts.length,
-    duration_seconds: Math.ceil(run.elapsedMs / 1000), audit_plan_digest: ticket.planDigest,
+    duration_seconds: Math.ceil((run.elapsedMs - (run.resources?.waitMs ?? 0)) / 1000), audit_plan_digest: ticket.planDigest,
     source_identity_digest: ticket.preflightDigest, audit_ticket_digest: ticket.integrity,
     additional_cost_yen: run.attempts.reduce((sum, a) => sum + a.costYen, 0),
     attempts: run.attempts.map(({ outcome, retry }) => ({ outcome, retry })) };
@@ -285,8 +343,8 @@ export function monitorAudit(plan, approval, expected, request, authorization, d
   fs.mkdirSync(root, { mode: 0o700 });
   writeExclusive(root, "source-identity.json", session.local);
   writeExclusive(root, "audit-ticket.json", session.ticket);
-  const remaining = plan.auditBudget.maxSeconds * 1000 - (Date.now() - utc(session.ticket.startedAt));
-  listen(session, remaining, { status: "started", ticket: session.ticket }, (reason, row, emit) => {
+  session.tracker.bind(root);
+  listen(session, { status: "started", ticket: session.ticket }, (reason, row, emit) => {
     reason ??= metadataError(row, session.ticket);
     const generate = row?.generateMetadata === true, details = row?.details ?? {};
     const run = session.finish(root, reason);
@@ -295,8 +353,8 @@ export function monitorAudit(plan, approval, expected, request, authorization, d
       try { writeExclusive(root, "run-metadata.json", { ...details, ...staticMetadata(plan, session.ticket, run) }); }
       catch { process.exitCode = 1; emit({ status: "metadata_write_failed" }); return; }
     }
-    emit({ status: run.status, pending: run.pending, stopReason: run.stopReason, runDigest: run.integrity,
-      completed_at: run.completedAt, duration_seconds: Math.ceil(run.elapsedMs / 1000) });
+    emit({ status: run.status, totalMs: run.elapsedMs, waitMs: run.resources.waitMs, pending: run.pending, stopReason: run.stopReason, runDigest: run.integrity,
+      completed_at: run.completedAt, duration_seconds: Math.ceil((run.elapsedMs - (run.resources?.waitMs ?? 0)) / 1000) });
     if (run.status !== "complete") process.exitCode = 2;
   });
 }
@@ -314,7 +372,7 @@ function metadataError(row, ticket) {
 export function rehearseAudit() {
   const budget = { maxSeconds: 120, maxAgentInvocations: 2, estimate: { approvedAdditionalCostYen: 0 } };
   const tracker = trackAttempts(budget, process.hrtime.bigint());
-  listen(tracker, budget.maxSeconds * 1000, { status: "started", rehearsal: true }, (reason, row, emit) => {
+  listen(tracker, { status: "started", rehearsal: true }, (reason, row, emit) => {
     const progress = tracker.progress();
     if (!reason && (progress.ended !== 2 || progress.pendingIds.length)) reason = "unfinished_attempt";
     emit({ ...progress, status: reason ? "rehearsal_stopped" : "rehearsed", stopReason: reason });
@@ -322,28 +380,47 @@ export function rehearseAudit() {
   });
 }
 
-function listen(session, remaining, started, finalize) {
+function listen(session, started, finalize) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
   const emit = value => console.log(JSON.stringify(started.rehearsal ? { rehearsal: true, ...value } : value));
   let closed = false;
   const interrupt = () => close("interrupted");
-  const timer = setTimeout(() => close("time"), Math.max(0, remaining));
+  const tracker = session.tracker ?? session;
+  let previous = Date.now(), warned = false, preserve = false;
+  const timer = setInterval(() => {
+    const now = Date.now();
+    const reason = tracker.time.stop();
+    if (reason || now - previous > 60000) return close(reason ?? "parent_discontinuity");
+    previous = now;
+    const view = session.progress();
+    if (view.waiting && !tracker.unchanged()) return close("changed_during_wait");
+    if (!started.rehearsal && !view.waiting && view.preserveEvidence && !preserve)
+      emit({ ...view, action: "finish_or_preserve_evidence" });
+    preserve = view.preserveEvidence;
+    if (view.checkPending && !warned) emit({ ...view, action: "check_pending_agents_and_service" });
+    warned = view.checkPending;
+  }, 1000);
   function close(reason, row) {
     if (closed) return;
     closed = true;
-    clearTimeout(timer);
+    clearInterval(timer);
     process.off("SIGINT", interrupt); process.off("SIGTERM", interrupt);
     input.close();
     finalize(reason, row, emit);
   }
   process.once("SIGINT", interrupt); process.once("SIGTERM", interrupt);
+  process.stdin.on("error", () => close("input_error"));
+  input.on("error", () => close("input_error"));
   input.on("close", () => close("input_closed"));
   input.on("line", line => {
     if (closed) return;
+    if (Date.now() - previous > 60000) return close("parent_discontinuity");
+    if (tracker.time.stop()) return close(tracker.time.stop());
     let row;
     try { row = JSON.parse(line); } catch { close("invalid_event"); return; }
     if (row?.event === "progress" && Object.keys(row).length === 1) return emit(session.progress());
     if (row?.event === "finish") {
+      if (tracker.time.waiting || Object.keys(row).some(k => /wait|elapsed|paused|duration/i.test(k))) return close("invalid_finish");
       if (row.reserveSeconds !== undefined) {
         if (!Number.isFinite(row.reserveSeconds) || row.reserveSeconds <= 0) return close("invalid_reservation");
         if (!session.canFinish(row.reserveSeconds)) return close("time");
@@ -355,4 +432,62 @@ function listen(session, remaining, started, finalize) {
     catch (error) { close(error instanceof WorkflowError ? error.message : "invalid_event"); }
   });
   emit(started);
+}
+
+// The receiver meters a separately authorized independent review. This does
+// not grant the receiver the executor role or mint a Cloudflare result.
+export function monitorFollowUp(plan, approval, directory, inspect) {
+  requireApproval(plan, approval);
+  const initial = inspect();
+  const ledger = initial.resources;
+  if (!ledger?.canStart || initial.reasons.join() !== "supplement_required")
+    fail(ledger?.action ?? "Review inspect-static blockers and budget.");
+  const limits = deadlines(plan, ledger.expires, ledger.authorization);
+  const timing = timeWindow(ledger.budget, limits, Date.now());
+  if (!timing.fits) fail(timing.action);
+  if (!directory || relative(directory).includes("/")) fail("Choose a new evidence directory.");
+  const root = path.join(plan.outputRoot, directory);
+  fs.mkdirSync(root, { mode: 0o700 });
+  const { budget, authorization, deltaDigest } = ledger;
+  const recheck = () => {
+    requireApproval(plan, approval);
+    const next = inspect();
+    if (next.reasons.join() !== "supplement_required" || next.delta?.deltaDigest !== deltaDigest ||
+        digest(ledger.authorization) !== digest(next.resources?.authorization) ||
+        digest(next.resources?.budget) !== digest(budget)) fail("follow_up_binding_changed");
+    return digest([deltaDigest, authorization, ledger.previous]);
+  };
+  const start = process.hrtime.bigint();
+  const ticket = { kind: "static-follow-up-v1", runId: crypto.randomUUID(), planDigest: plan.integrity,
+    original: ledger.originalDigest, deltaDigest, authorization, budget, startedAt: new Date().toISOString() };
+  const tracker = trackAttempts(budget, start, plan, recheck, limits);
+  tracker.bind(root);
+  // One successor per parent in this private ledger. A crash leaves a
+  // reservation, never a reusable approval or automatically resumed ticket.
+  writeExclusive(plan.outputRoot, "follow-up-" + ledger.previous + ".json", { directory, runId: ticket.runId });
+  writeExclusive(root, "follow-up-ticket.json", seal(ticket));
+  listen(tracker, { status: "started", ticket: seal(ticket) }, (reason, row, emit) => {
+    let details = {};
+    try {
+      if (!reason) {
+        recheck();
+        const review = readFile(safePath(root, "review.json"));
+        const tests = readFile(safePath(root, "tests.json"));
+        const check = JSON.parse(review);
+        if (check.deltaDigest !== deltaDigest || JSON.parse(tests).deltaDigest !== deltaDigest ||
+            !Array.isArray(check.newFindings) || !check.newFindings.every(f => label(f.id)) ||
+            !tracker.attempts.some(a => a.agentId === check.reviewer && a.outcome === "success")) fail("review_unverified");
+        details = { verification: digest(review), regression: digest(tests),
+          reviewer: check.reviewer, findingIds: check.newFindings.map(f => f.id) };
+      }
+    } catch { reason = "review_or_binding_unverified"; }
+    reason ??= tracker.stopReason();
+    if (tracker.progress().pendingIds.length) reason ??= "unfinished_attempt";
+    const record = seal({ ...ticket, ...details, status: reason ? "incomplete" : "complete", stopReason: reason,
+      completedAt: new Date().toISOString(), elapsedMs: tracker.time.total(), resources: tracker.time.record(),
+      attempts: tracker.attempts });
+    writeExclusive(root, "follow-up-run.json", record);
+    emit({ status: record.status, stopReason: reason, runDigest: record.integrity, ...details });
+    if (reason) process.exitCode = 2;
+  });
 }
