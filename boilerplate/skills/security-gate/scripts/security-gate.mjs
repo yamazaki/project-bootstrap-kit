@@ -2,14 +2,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { inspectStatic, inspectExternal, externalIndex, reviewExternal, includeExternal, acceptFindings, auditStats, createPlan, diagnose, preflight, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
+import { relocateStatic, inspectStatic, inspectExternal, externalIndex, reviewExternal, includeExternal, acceptFindings, auditStats, createPlan, diagnose, preflight, evaluate, fail, inside, json, reuseResult, WorkflowError, writeExclusive } from "./security-lib.mjs";
 import { installProvider } from "./install.mjs";
 import { monitorFollowUp, monitorAudit, rehearseAudit, readiness } from "./audit-run.mjs";
 import { checkCloudflare, importCloudflare, importOsv, noDependencies, runOsv } from "./providers.mjs";
 
 export async function main(argv) {
   if (!argv.length || ["help", "--help"].includes(argv[0])) {
-    console.log("Commands: start-followup, inspect-static, inspect-external, external-index, review-external, plan, readiness, preflight, rehearse-audit, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
+    console.log("Commands: relocate-static, start-followup, inspect-static, inspect-external, external-index, review-external, plan, readiness, preflight, rehearse-audit, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, no-dependencies, accept-findings, reuse, gate. Read references/commands.md; all writes require real authorization and the exact plan digest. Mantis is explicit-request-only.");
     return;
   }
   const command = argv.shift(); const args = {}; const repeated = new Set(["scope", "input", "finding", "record", "external-material"]);
@@ -32,13 +32,15 @@ export async function main(argv) {
     "external-index": ["plan", "review"],
     "review-external": ["plan", "report", "review", "accept-digest"],
     "inspect-external": ["previous-plan", "previous-receipt", "plan", "candidate", "external-material", "osv-result", "decisions"],
+    "relocate-static": ["plan", "approve-plan", "static-base", "archive-root", "request", "result-digest",
+      "run-digest", "history-head", "previous-move", "owner", "reason", "confirm", "decisions"],
     "inspect-static": ["plan", "static-base", "supplement", "decisions", "budget"],
     "start-followup": ["plan", "approve-plan", "static-base", "budget", "directory", "decisions"],
     gate: ["previous-plan", "previous-receipt", "plan", "static-base", "supplement", "external-material", ...evidenceKeys],
     diagnose: ["previous-receipt", "plan", "previous-plan", ...evidenceKeys, ...evidenceKeys.map(key => "previous-" + key)],
   };
   if (!options[command]) fail("Unknown security command; use --help.");
-  const allowed = new Set(["start-followup", "inspect-static", "inspect-external", "readiness", "diagnose", "audit-stats", "rehearse-audit", "start-audit", "check-cloudflare"].includes(command) ? options[command] : [...options[command], "save"]);
+  const allowed = new Set(["relocate-static", "start-followup", "inspect-static", "inspect-external", "readiness", "diagnose", "audit-stats", "rehearse-audit", "start-audit", "check-cloudflare"].includes(command) ? options[command] : [...options[command], "save"]);
   for (let i = 0; i < argv.length; i += 2) {
     const key = argv[i]?.replace(/^--/u, "");
     if (!argv[i]?.startsWith("--") || !allowed.has(key) || argv[i + 1] === undefined || argv[i + 1].startsWith("--") || (args[key] !== undefined && !repeated.has(key))) fail("Unknown, duplicate, or missing option.");
@@ -58,10 +60,12 @@ export async function main(argv) {
   } else {
     if (!args.plan) fail("Missing --plan.");
     const plan = json(path.resolve(args.plan)); const approval = args["approve-plan"];
-    if (command === "inspect-static" || command === "start-followup") {
+    if (command === "relocate-static") {
+      value = relocateStatic(plan, args, args.decisions ? json(path.resolve(args.decisions)) : []);
+    } else if (command === "inspect-static" || command === "start-followup") {
       if (!args["static-base"]) fail("Supply --static-base.");
-      const inspect = () => inspectStatic(plan, args["static-base"], args.supplement,
-        args.decisions ? json(path.resolve(args.decisions)) : [], new Date(), args.budget);
+      const inspect = active => inspectStatic(plan, args["static-base"], args.supplement,
+        args.decisions ? json(path.resolve(args.decisions)) : [], new Date(), args.budget, active);
       if (command === "start-followup") return monitorFollowUp(plan, approval, args.directory, inspect);
       value = inspect();
     } else if (command === "external-index") {
@@ -115,7 +119,7 @@ export async function main(argv) {
         : includeExternal(evaluate(plan, current, new Date(), current.decisions, current.receipt), plan,
           (args["external-material"] ?? []).map(file => json(path.resolve(file))));
     }
-    else fail("Commands: start-followup, inspect-static, inspect-external, external-index, review-external, plan, readiness, preflight, rehearse-audit, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
+    else fail("Commands: relocate-static, start-followup, inspect-static, inspect-external, external-index, review-external, plan, readiness, preflight, rehearse-audit, start-audit, check-cloudflare, audit-stats, diagnose, install, run-osv, import-osv, import-cloudflare, gate. Read the security-gate skill before execution.");
   }
   if (args.save) {
     const destination = path.resolve(args.save); const parent = fs.realpathSync(path.dirname(destination));

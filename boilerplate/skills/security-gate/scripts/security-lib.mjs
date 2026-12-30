@@ -330,12 +330,12 @@ export function coverageSummary(ledger) {
   return counts;
 }
 
-function verifiedLedger(plan, result) {
+function verifiedLedger(plan, result, archive = plan.outputRoot) {
   const entries = result.evidence.filter((e) => path.basename(e.path) === "coverage-ledger.json");
   if (entries.length !== 1) fail("Expected one coverage ledger.");
   const [entry] = entries;
   const rel = path.relative(plan.outputRoot, entry.path).split(path.sep).join("/");
-  const bytes = readFile(safePath(plan.outputRoot, rel));
+  const bytes = readFile(safePath(archive, rel));
   if (digest(bytes) !== entry.digest) fail("Changed coverage ledger.");
   const ledger = JSON.parse(bytes.toString("utf8"));
   if (!Array.isArray(ledger) || !result.coverage || digest(coverageSummary(ledger)) !== digest(result.coverage)) {
@@ -344,8 +344,8 @@ function verifiedLedger(plan, result) {
   return ledger;
 }
 
-function assessCoverage(plan, result, decisions, now, blocked, review) {
-  const ledger = verifiedLedger(plan, result);
+function assessCoverage(plan, result, decisions, now, blocked, review, archive) {
+  const ledger = verifiedLedger(plan, result, archive);
   const required = new Set(plan.policy.requiredCoverageIds);
   const outside = new Set(plan.policy.outOfScopeIds);
   const byUnit = new Map();
@@ -1272,9 +1272,76 @@ function verifiedSupplement(plan, review, item, proof, received, file) {
   return !outputs.size;
 }
 
+// No filesystem access to historical absolute paths in the relocation route.
+// The operator supplies the current root and an independently reconciled tip.
+function privateArchive(plan, root) {
+  if (!path.isAbsolute(root) || path.resolve(root) !== root || fs.realpathSync(root) !== root ||
+      !fs.lstatSync(root).isDirectory() || inside(plan.target, root) || inside(root, plan.target) ||
+      (process.platform !== "win32" && (fs.statSync(root).mode & 0o077))) fail("unsafe_archive");
+}
+
+function relocationChain(plan, base, file, old, result, now, move) {
+  const prefix = "static-move-" + result.integrity + "-";
+  const entries = fs.readdirSync(plan.outputRoot).filter(n => n.startsWith(prefix));
+  if (!entries.length && !move && base.relocation === undefined) return;
+  privateArchive(plan, plan.outputRoot);
+  const history = base.history ?? [];
+  if (!Array.isArray(history) || history.length > 1000 || entries.length > 1000) fail("invalid_archive_chain");
+  const records = [];
+  let previous = "none", after = Date.parse(result.completedAt), rounds = 0;
+  const identity = { originalRoot: old.outputRoot, planDigest: old.integrity, resultDigest: result.integrity,
+    runDigest: base.runDigest, reportDigest: result.reportDigest, owner: plan.policy.owner };
+  for (let i = 1; i <= entries.length; i++) {
+    const record = json(file(prefix + i + ".json"));
+    checkSeal(record);
+    if (record.kind !== "static-move-v1" || !documented(record.reason) || record.confirmation !== "authorized-single-ledger" ||
+        record.previous !== previous || record.status !== "verified" ||
+        Object.keys(identity).some(k => identity[k] !== record[k]) ||
+        !(after <= Date.parse(record.verifiedAt) && Date.parse(record.verifiedAt) <= now.getTime()) ||
+        !Number.isInteger(record.rounds) || record.rounds < rounds || record.rounds > history.length ||
+        record.head !== (record.rounds ? history[record.rounds - 1].runDigest : result.integrity) ||
+        record.historyDigest !== digest(history.slice(0, record.rounds))) fail("invalid_archive_chain");
+    records.push(record);
+    previous = record.integrity;
+    after = Date.parse(record.verifiedAt);
+    rounds = record.rounds;
+  }
+  if ((records.length ? base.relocation !== previous : base.relocation !== undefined) || (!move && !records.length)) fail("confirm_latest_relocation");
+  const last = records.at(-1);
+  if (move) {
+    if (move.confirm !== "authorized-single-ledger" || !documented(move.reason) || !documented(move.owner) ||
+        move.owner !== identity.owner || move["result-digest"] !== result.integrity || move["run-digest"] !== base.runDigest ||
+        move["previous-move"] !== previous || move["history-head"] !== (history.at(-1)?.runDigest ?? result.integrity) ||
+        !documented(move.request) || entries.length >= 1000) fail("confirm_archive_authority_and_head");
+  } else if (last.outputRoot !== plan.outputRoot) fail("confirm_latest_relocation");
+  const root = move ? move["archive-root"] : last.archiveRoot;
+  privateArchive(plan, root);
+  const request = move ? move.request : last.request;
+  const issued = json(file(request));
+  checkSeal(issued);
+  if (issued.integrity !== requestFor(old).integrity) fail("wrong_original_request");
+  const copies = [base.plan, base.result, request].map(n => digest(readFile(file(n))));
+  for (const record of records) if (digest(record.copies) !== digest(copies)) fail("changed_original_copies");
+  const pending = move && { kind: "static-move-v1", ...identity, previous, archiveRoot: root, outputRoot: plan.outputRoot,
+    request, copies, reason: move.reason, confirmation: move.confirm, verifiedAt: now.toISOString(),
+    rounds: history.length, head: move["history-head"], historyDigest: digest(history), status: "verified" };
+  return { root, records, pending, name: prefix + (entries.length + 1) + ".json", tip: previous };
+}
+
+export function relocateStatic(plan, args, decisions = []) {
+  requireApproval(plan, args["approve-plan"]);
+  const check = assessStatic(plan, args["static-base"], undefined, decisions, new Date(), true, undefined, args);
+  if (!check.pendingMove || check.reasons.join() !== "supplement_required")
+    fail("Relocation blocked: " + check.reasons.join(", "));
+  const { name, record } = check.pendingMove;
+  writeExclusive(plan.outputRoot, name, record);
+  return { status: "verified", name, relocation: record.integrity, head: record.head, rounds: record.rounds,
+    cumulative: check.resources.cumulative, expiresAt: check.resources.expiresAt };
+}
+
 // Historical plans must never authorize execution. Reconstruct their request only
 // to check the retained, already imported parent run against its original binding.
-function staticBaseline(plan, base, file, decisions, now) {
+function staticBaseline(plan, base, file, decisions, now, move) {
   const old = json(file(base.plan)), result = json(file(base.result));
   checkSeal(old);
   checkSeal(result);
@@ -1290,7 +1357,7 @@ function staticBaseline(plan, base, file, decisions, now) {
       !Array.isArray(old.sourceEntries) || digest(old.sourceEntries) !== old.sourceFingerprint ||
       digest(old.sourceEntries.map(e => e.path)) !== old.sourceIdentity.files ||
       digest(old.sourceEntries.map(e => [e.path, e.hash])) !== old.sourceIdentity.contents ||
-      inside(plan.target, old.outputRoot) || fs.realpathSync(old.outputRoot) !== old.outputRoot ||
+      !path.isAbsolute(old.outputRoot) || path.resolve(old.outputRoot) !== old.outputRoot ||
       digest(budget) !== digest(auditBudget(old.policy, old.scopes, old.sourceEntries.length, budget.estimate)) ||
       result.kind !== "security-result" || result.schemaVersion !== 1 || result.provider !== "cloudflare" ||
       result.planDigest !== old.integrity || result.sourceFingerprint !== old.sourceFingerprint ||
@@ -1299,16 +1366,23 @@ function staticBaseline(plan, base, file, decisions, now) {
       result.validators.coverage !== "passed" || result.coverageGaps.length ||
       digest(result.auditBudget) !== digest(budget) || result.runDigest !== base.runDigest ||
       digest(result.evidence.map(e => e.digest)) !== result.reportDigest) fail("Invalid static baseline.");
-  const root = path.dirname(result.evidence[0].path);
+  const relocation = relocationChain(plan, base, file, old, result, now, move);
+  const archive = relocation?.root ?? old.outputRoot;
+  if (!relocation && (inside(plan.target, archive) || fs.realpathSync(archive) !== archive)) fail("invalid_original");
+  const original = path.dirname(result.evidence[0].path);
+  const subdir = path.relative(old.outputRoot, original).split(path.sep).join("/");
+  const root = subdir ? safePath(archive, subdir) : archive;
   const names = ["run-metadata.json", ...contentNames, "audit-ticket.json", "audit-run.json", "source-identity.json"];
-  if (result.evidence.length !== names.length) fail("Incomplete original.");
-  const read = name => json(safePath(root, name));
+  if (result.evidence.length !== names.length || original !== path.join(old.outputRoot, subdir)) fail("Incomplete original.");
+  const bytes = new Map();
+  const read = name => JSON.parse(bytes.get(name));
   for (const [index, name] of names.entries()) {
     const entry = result.evidence[index];
     try {
-      if (entry.path !== path.join(root, name) ||
-          digest(readFile(safePath(old.outputRoot, path.relative(old.outputRoot, entry.path).split(path.sep).join("/")))) !== entry.digest)
-        fail("changed");
+      if (entry.path !== path.join(original, name)) fail("changed");
+      const data = readFile(safePath(root, name));
+      if (digest(data) !== entry.digest) fail("changed");
+      bytes.set(name, data);
     } catch { fail("restore_original:" + name); }
   }
   const metadata = read("run-metadata.json"), run = read("audit-run.json"), ticket = read("audit-ticket.json");
@@ -1329,16 +1403,21 @@ function staticBaseline(plan, base, file, decisions, now) {
   if (seconds > budget.maxSeconds || metadata.agent_invocations > metadata.budget ||
       metadata.additional_cost_yen > budget.estimate.approvedAdditionalCostYen) fail("original_budget_exceeded");
   const pending = [];
-  assessCoverage(old, result, decisions, now, reasons, pending);
-  return { old, result, reasons: [...reasons, ...pending], callLimit: metadata.budget };
+  assessCoverage(old, result, decisions, now, reasons, pending, archive);
+  return { old, result, relocation, reasons: [...reasons, ...pending], callLimit: metadata.budget };
 }
 
-export function inspectStatic(plan, base, supplement, decisions = [], now = new Date(), requested) {
+export function inspectStatic(plan, base, supplement, decisions = [], now = new Date(), requested, active) {
   validatePlan(plan, undefined, now);
-  return assessStatic(plan, base, supplement, decisions, now, true, requested);
+  return assessStatic(plan, base, supplement, decisions, now, true, requested, undefined, active);
 }
 
-function assessStatic(plan, baseName, supplement, decisions, now, inspect, requested) {
+function staticBinding(old, result, plan, tip) {
+  const binding = digest([old.integrity, result.integrity, plan.integrity]);
+  return tip ? digest([binding, tip]) : binding;
+}
+
+function assessStatic(plan, baseName, supplement, decisions, now, inspect, requested, move, active) {
   const out = { state: "BLOCKED", reasons: [] };
   const stop = reason => { out.reasons.push(reason); return out; };
   const file = name => safePath(plan.outputRoot, name);
@@ -1351,9 +1430,10 @@ function assessStatic(plan, baseName, supplement, decisions, now, inspect, reque
     if (fs.realpathSync(plan.outputRoot) !== plan.outputRoot || inside(plan.target, plan.outputRoot) ||
         (process.platform !== "win32" && (fs.statSync(plan.outputRoot).mode & 0o077))) return stop("unsafe_output_root");
     const base = json(file(baseName));
-    const { old, result, reasons, callLimit } = staticBaseline(plan, base, file, decisions, now);
+    const { old, result, relocation, reasons, callLimit } = staticBaseline(plan, base, file, decisions, now, move);
     out.reported = "complete";
-    out.binding = digest([old.integrity, result.integrity, plan.integrity]);
+    out.binding = staticBinding(old, result, plan, relocation?.tip);
+    if (relocation) out.relocation = relocation.tip;
     out.reasons.push(...reasons);
     const expires = Date.parse(result.completedAt) + old.policy.baselineMaxAgeHours * 3600000;
     if (now.getTime() >= expires || Date.parse(result.completedAt) > Date.parse(plan.createdAt)) return stop("stale_baseline");
@@ -1366,7 +1446,17 @@ function assessStatic(plan, baseName, supplement, decisions, now, inspect, reque
     if (!expected.files) return stop(expected.state === "recover" ? "recover_evidence" : "full_review_required");
     expected.deltaDigest = digest([out.binding, expected.deltaDigest]);
     failure = "invalid_follow_up_history";
-    const { ledger, consume } = followUpLedger(plan, base, file, result, old, callLimit, expires, expected, now, requested);
+    const { ledger, consume, reservation } = followUpLedger(plan, base, file, result, old, callLimit, expires, expected, now, requested, relocation);
+    if (relocation) {
+      const next = reservation();
+      if (active && (next?.runId !== active.runId || next.directory !== active.directory)) fail("lost_reservation");
+      if (!active && !supplement && next) fail("unaccounted_successor");
+      if (move) {
+        if (ledger.after > now.getTime()) fail("future_history");
+        out.pendingMove = { name: relocation.name, record: seal({ ...relocation.pending,
+          cumulative: { ...ledger.cumulative }, expiresAt: ledger.expiresAt }) };
+      }
+    }
     if (inspect) {
       out.resources = ledger;
       out.resources.crossCheckout = old.target !== plan.target;
@@ -1443,7 +1533,9 @@ function assessStatic(plan, baseName, supplement, decisions, now, inspect, reque
     if (inspect && error.message?.startsWith("restore_original:")) out.missingOrChanged = error.message.slice(17);
     if (["restore_original_inventory", "incompatible_policy_or_tools", "original_budget_exceeded"].includes(error.message))
       return stop(error.message);
-    if (inspect && failure === "invalid_original") out.action = "restore_trusted_plan_result_and_report_at_original_location";
+    if (inspect && failure === "invalid_original") out.action = "restore_original_or_verify_with_relocate_static";
+    if (["unsafe_archive", "invalid_archive_chain", "confirm_latest_relocation", "confirm_archive_authority_and_head",
+      "wrong_original_request", "changed_original_copies"].includes(error.message)) return stop(error.message);
     return stop(failure);
   }
 }
@@ -1511,7 +1603,51 @@ function approvedBudget(auth, context, policy, now) {
     estimate: { ...auth.estimate, approvedAdditionalCostYen: limits.additionalCostYen } };
 }
 
-function followUpLedger(plan, base, file, result, old, callLimit, expires, expected, now, requested) {
+// A relocated ledger is dedicated to one baseline. Reject extra reservations
+// and orphaned round directories even when the base file omits their names.
+function checkRoundInventory(plan, reservations, directories) {
+  for (const entry of fs.readdirSync(plan.outputRoot, { withFileTypes: true })) {
+    if (/^follow-up-[a-f0-9]{64}\.json$/iu.test(entry.name) && !reservations.has(entry.name)) fail("forked_reservation");
+    if (entry.isSymbolicLink()) fail("unsafe_ledger_link");
+    if (entry.isDirectory() && !directories.has(entry.name) &&
+        fs.readdirSync(path.join(plan.outputRoot, entry.name)).some(n => /^follow-up-(ticket|run)\.json$/iu.test(n)))
+      fail("unaccounted_round");
+  }
+}
+
+// Retain decisions as historical evidence only. They never authorize a new plan.
+function retainedRound(ref, file, record, historical, directory, binding) {
+  const review = json(file(directory + "/review.json")), tests = json(file(directory + "/tests.json"));
+  const proof = evidence => {
+    if (!sha256(evidence?.sha256) || digest(readFile(file(evidence.path))) !== evidence.sha256) fail("missing_round_proof");
+  };
+  if (review.deltaDigest !== record.deltaDigest || tests.deltaDigest !== record.deltaDigest ||
+      review.reviewer !== record.reviewer || digest(review.newFindings.map(r => r.id)) !== digest(record.findingIds))
+    fail("changed_round_review");
+  proof(review.independence);
+  for (const row of [...review.newFindings, ...(review.outputs ?? [])]) if (row.evidence) proof(row.evidence);
+  if (ref.decision === null) return null;
+  const bytes = readFile(file(ref.decision));
+  const { supplement, approval } = JSON.parse(bytes);
+  if (supplement.run.runDigest !== record.integrity || supplement.run.path !== ref.path ||
+      supplement.deltaDigest !== record.deltaDigest || supplement.verification.sha256 !== record.verification ||
+      supplement.regression.sha256 !== record.regression || supplement.reviewer !== record.reviewer)
+    fail("wrong_round_decision");
+  proof(supplement.verification);
+  proof(supplement.regression);
+  if (approval) {
+    const { confirmation, ...statement } = approval;
+    proof(confirmation);
+    const choices = ref.decisions === undefined ? [] : json(file(ref.decisions));
+    if (!Array.isArray(choices) || approval.digest !== digest([binding, supplement, choices]) ||
+        approval.owner !== historical.policy.owner || digest(json(file(confirmation.path))) !== digest(statement) ||
+        !(Date.parse(record.completedAt) <= Date.parse(approval.decidedAt)))
+      fail("wrong_historical_owner");
+  }
+  return digest(bytes);
+}
+
+function followUpLedger(plan, base, file, result, old, callLimit, expires, expected, now, requested, relocation) {
   const original = { ...caps(old.auditBudget), agentInvocations: callLimit };
   const used = amounts(k => result.usage[k]);
   const ledger = { originalDigest: result.integrity, original, originalUsage: { ...used }, cumulative: used, previous: result.integrity,
@@ -1519,9 +1655,17 @@ function followUpLedger(plan, base, file, result, old, callLimit, expires, expec
   ledger.runs = [];
   const history = base.history ?? [];
   if (!Array.isArray(history) || history.length > 1000) fail("invalid_history");
+  const reservations = new Set(), directories = new Set(), runIds = new Set(), decisions = [];
   function reservation() {
     const name = safePath(plan.outputRoot, "follow-up-" + ledger.previous + ".json", { missing: true });
-    return fs.existsSync(name) ? json(name) : null;
+    if (!fs.existsSync(name)) return null;
+    const entry = json(name);
+    if (relocation) {
+      if (relative(entry.directory).includes("/") || !documented(entry.runId)) fail("invalid_reservation");
+      reservations.add(path.basename(name));
+      directories.add(entry.directory);
+    }
+    return entry;
   }
   const consume = (ref, latest) => {
     const record = json(file(ref.path));
@@ -1529,6 +1673,8 @@ function followUpLedger(plan, base, file, result, old, callLimit, expires, expec
     const reserved = reservation();
     if (!reserved || !documented(record.runId) || record.runId !== reserved.runId ||
         ref.path !== reserved.directory + "/follow-up-run.json") fail("conflicting_follow_up");
+    if (relocation && runIds.has(record.runId)) fail("duplicate_round");
+    runIds.add(record.runId);
     const ticket = json(file(reserved.directory + "/follow-up-ticket.json"));
     checkSeal(ticket);
     const fields = ["kind", "runId", "planDigest", "original", "deltaDigest", "authorization", "budget", "startedAt"];
@@ -1554,6 +1700,14 @@ function followUpLedger(plan, base, file, result, old, callLimit, expires, expec
         historical.auditRole !== "receive-static" || !historical.auditBudget.full ||
         digest(historical.auditBudget) !== digest(auditBudget(historical.policy, historical.scopes,
           historical.auditBudget.fileCount, historical.auditBudget.estimate))) fail("invalid_history_plan");
+    const prior = relocation?.records.findLast(r => r.rounds <= ledger.rounds);
+    if (record.relocation !== prior?.integrity || ticket.relocation !== record.relocation) fail("wrong_round_archive");
+    if (relocation && !latest) {
+      if (prior && (start < Date.parse(prior.verifiedAt) || prior.outputRoot !== historical.outputRoot))
+        fail("wrong_round_location");
+      const binding = staticBinding(old, result, historical, prior?.integrity);
+      decisions.push(retainedRound(ref, file, record, historical, reserved.directory, binding));
+    }
     const context = { ...ledger, available: allowance(historical, original, used),
       after: Math.max(ledger.after, Date.parse(historical.createdAt)), deltaDigest: latest ? expected.deltaDigest : record.deltaDigest };
     if (digest(budget) !== digest(approvedBudget(auth, context, historical.policy, start)) ||
@@ -1587,7 +1741,19 @@ function followUpLedger(plan, base, file, result, old, callLimit, expires, expec
     ledger.findingIds = [...new Set([...ledger.findingIds, ...record.findingIds])];
     return { record, actual };
   };
-  for (const ref of history) consume(ref, false);
+  function verifyPrefix() {
+    for (const record of relocation?.records ?? []) {
+      if (record.rounds === ledger.rounds && (record.expiresAt !== ledger.expiresAt ||
+          digest(record.cumulative) !== digest(used) || digest(record.decisions) !== digest(decisions) ||
+          Date.parse(record.verifiedAt) < ledger.after)) fail("changed_history_prefix");
+    }
+  }
+  verifyPrefix();
+  for (const ref of history) {
+    consume(ref, false);
+    verifyPrefix();
+  }
+  if (relocation?.pending) relocation.pending.decisions = decisions;
   if ((history.length || base.historyHead !== undefined) && base.historyHead !== ledger.previous) fail("invalid_history_head");
   ledger.after = Math.max(ledger.after, Date.parse(plan.createdAt));
   ledger.deltaDigest = expected.deltaDigest;
@@ -1612,5 +1778,6 @@ function followUpLedger(plan, base, file, result, old, callLimit, expires, expec
     } catch { ledger.action = "check_approval_binding_limits_and_expiry"; }
   }
   if (reservation()) Object.assign(ledger, { canStart: false, action: "retain_prior_run_and_extend_history" });
-  return { ledger, consume };
+  if (relocation) checkRoundInventory(plan, reservations, directories);
+  return { ledger, consume, reservation };
 }

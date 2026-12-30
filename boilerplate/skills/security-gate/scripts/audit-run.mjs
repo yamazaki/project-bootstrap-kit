@@ -451,7 +451,9 @@ export function monitorFollowUp(plan, approval, directory, inspect) {
   const { budget, authorization, deltaDigest } = ledger;
   const recheck = () => {
     requireApproval(plan, approval);
-    const next = inspect();
+    const next = inspect({ directory, runId: ticket.runId });
+    if (initial.relocation && digest(JSON.parse(readFile(safePath(root, "follow-up-ticket.json")))) !== digest(seal(ticket)))
+      fail("follow_up_ticket_changed");
     if (next.reasons.join() !== "supplement_required" || next.delta?.deltaDigest !== deltaDigest ||
         digest(ledger.authorization) !== digest(next.resources?.authorization) ||
         digest(next.resources?.budget) !== digest(budget)) fail("follow_up_binding_changed");
@@ -459,7 +461,8 @@ export function monitorFollowUp(plan, approval, directory, inspect) {
   };
   const start = process.hrtime.bigint();
   const ticket = { kind: "static-follow-up-v1", runId: crypto.randomUUID(), planDigest: plan.integrity,
-    original: ledger.originalDigest, deltaDigest, authorization, budget, startedAt: new Date().toISOString() };
+    original: ledger.originalDigest, ...(initial.relocation ? { relocation: initial.relocation } : {}),
+    deltaDigest, authorization, budget, startedAt: new Date().toISOString() };
   const tracker = trackAttempts(budget, start, plan, recheck, limits);
   tracker.bind(root);
   // One successor per parent in this private ledger. A crash leaves a

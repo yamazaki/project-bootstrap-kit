@@ -1061,9 +1061,11 @@ try {
       assert.equal(stopped.stopReason, reason);
     }
   });
-  await test("596 files, shallow original, 1616 seconds and 28 calls: separate budget covers 46 changes in a second checkout", async f => {
+  for (const moved of [false, true]) await test(moved ? "static relocation, two rounds, second move and tampering" :
+    "596 files, shallow original, 1616 seconds and 28 calls: separate budget covers 46 changes in a second checkout", async f => {
     const policy = "docs/SECURITY_ASSURANCE.json";
     put(f.target, policy, { ...f.make().policy, codeAuditMaxSeconds: 1800 });
+    if (moved) put(f.target, "package-lock.json", "{}");
     const size = snapshot(f.target, ["."]).entries.length;
     for (let i = 0; i < 596 - size; i++) put(f.target, "src/file" + i, "v1");
     const initial = await setupRun(f);
@@ -1073,7 +1075,8 @@ try {
       fixtureGit(f.target, "clone", "-q", "--no-local", ...(shallow ? ["--depth", "1"] : []), f.target, target);
       return target;
     };
-    const originalTarget = clone("shallow", true), candidate = clone("candidate");
+    const originalTarget = clone("shallow", true);
+    let candidate = clone("candidate");
     assert(fs.existsSync(path.join(originalTarget, ".git/shallow")));
     const outputRoot = fs.mkdtempSync(path.join(f.outputRoot, "old-"));
     const estimate = { ...initial.auditBudget.estimate, seconds: 1600, agentInvocations: 24 };
@@ -1095,7 +1098,7 @@ try {
     const result = importCloudflare(old, root, old.integrity, run.integrity);
     assert.equal(result.usage.seconds, 1616.043);
     assert.equal(old.sourceEntries.length, 596);
-    const P = fs.mkdtempSync(path.join(f.outputRoot, "private-"));
+    let P = fs.mkdtempSync(path.join(f.outputRoot, "private-"));
     const save = (n, data) => put(P, n, data);
     save("old", old);
     save("accepted", result);
@@ -1103,13 +1106,67 @@ try {
     save("base", base);
     for (let i = 0; i < 32; i++) put(candidate, "src/file" + i, "v2");
     for (let i = 0; i < 13; i++) put(candidate, "test/" + i, "new");
-    put(candidate, policy, { ...old.policy, auditResources: { fullSeconds: 7200, fullCalls: 128, followUpSeconds: 900, followUpCalls: 16 } });
+    put(candidate, policy, { ...old.policy, auditResources: { fullSeconds: 7200, fullCalls: 128, followUpSeconds: 900, followUpCalls: 16, ...(moved ? { maxWaitSeconds: 120 } : {}) } });
     const commit = () => { fixtureGit(candidate, "add", "."); fixtureGit(candidate, "commit", "-qm", "candidate"); };
     commit();
     const make = (target = candidate) => f.make({ target, outputRoot: P, estimate, auditRole: "receive-static", capabilities: {} });
-    const plan = make();
+    let plan = make();
     save("plan", plan);
     const preview = (p = plan, b = "base", budget) => inspectStatic(p, b, undefined, [], new Date(), budget);
+    let archive = outputRoot;
+    const relocate = (head, overrides = {}, success = true) => {
+      const args = { plan: path.join(P, "plan"), "approve-plan": plan.integrity, "static-base": "base",
+        request: "issued", "archive-root": archive, "result-digest": result.integrity, "run-digest": run.integrity,
+        "previous-move": base.relocation ?? "none", "history-head": head, owner: plan.policy.owner,
+        reason: "private archive migration", confirm: "authorized-single-ledger", ...overrides };
+      const cli = spawnSync(process.execPath, [gateCli, "relocate-static",
+        ...Object.entries(args).flatMap(([k, v]) => ["--" + k, v])], { encoding: "utf8" });
+      assert.equal(cli.status, success ? 0 : 1, cli.stderr || cli.stdout);
+      if (success) return JSON.parse(cli.stdout);
+    };
+    const report = () => path.join(archive, path.basename(root), "REPORT.md");
+    const originalReport = readFile(report());
+    if (moved) {
+      assert.equal(preview().delta.state, "supplementable");
+      archive = outputRoot + "-restored";
+      fs.renameSync(outputRoot, archive);
+      assert(!fs.existsSync(outputRoot));
+      fs.renameSync(candidate, candidate + "-restored");
+      candidate += "-restored";
+      plan = make();
+      save("plan", plan);
+      save("issued", request);
+      assert.deepEqual(preview().reasons, ["invalid_original"]);
+      const link = archive + "-link";
+      fs.symlinkSync(archive, link);
+      for (const override of [{ "archive-root": link }, { "archive-root": candidate }, { request: "../issued" },
+        { confirm: "unknown" }, { "run-digest": digest("other") }, { "result-digest": digest("other") },
+        { "history-head": digest("other") }, { "previous-move": digest("missing") }])
+        relocate(result.integrity, override, false);
+      fs.chmodSync(archive, 0o755);
+      if (process.platform !== "win32") relocate(result.integrity, {}, false);
+      fs.chmodSync(archive, 0o700);
+      const checked = relocate(result.integrity);
+      assert.equal(checked.rounds, 0);
+      assert(!preview().delta);
+      base.relocation = checked.relocation;
+      save("base", base);
+      assert.equal(preview().delta.state, "supplementable");
+      assert.equal(evaluate(plan, { staticBase: "base" }).state, "BLOCKED");
+      for (const entry of result.evidence) {
+        const name = path.join(archive, path.relative(outputRoot, entry.path));
+        const saved = readFile(name);
+        fs.writeFileSync(name, "other audit");
+        assert.equal(preview().missingOrChanged, path.basename(name));
+        fs.writeFileSync(name, saved);
+      }
+      fs.renameSync(report(), report() + ".bak");
+      assert(!preview().delta);
+      fs.symlinkSync(report() + ".bak", report());
+      assert(!preview().delta);
+      fs.unlinkSync(report());
+      fs.renameSync(report() + ".bak", report());
+    }
     const first = preview();
     assert.deepEqual(first.reasons, ["supplement_required"], JSON.stringify(first.reasons));
     const { delta, resources } = first;
@@ -1152,6 +1209,12 @@ try {
       const send = async row => { child.stdin.write(JSON.stringify(row) + "\n"); return next(); };
       try {
         assert.equal((await next()).status, "started");
+        if (moved) {
+          const { challenge } = await send({ event: "pause", stopped: true, scope: "approval", reason: "test" });
+          save(directory + "-consent", { challenge, approved: true, decidedAt: new Date().toISOString(),
+            owner: plan.policy.owner, reference: "owner" });
+          assert((await send({ event: "resume", decision: directory + "-consent", remainingSeconds: 30 })).resumed);
+        }
         assert((await send(launch("x"))).accepted);
         const reviewer = "agent-x", developer = "developer", receiver = "receiver", deltaDigest = delta.deltaDigest;
         const common = { reviewer, independent: true, impact: "all callers checked", completedAt: new Date().toISOString() };
@@ -1178,7 +1241,7 @@ try {
       } finally { child.stdin.end(); }
     };
     const prior = await execute(1, first, [{ id: "later", severity: "low", path: "src/file1", resolved: false }]);
-    const history = { ...base, history: [{ ...prior, plan: "plan" }], historyHead: prior.runDigest };
+    const history = { ...base, history: [{ ...prior, plan: "plan", decision: null }], historyHead: prior.runDigest };
     save("base", history);
     const previousRun = json(path.join(P, prior.path));
     const originalAttempt = previousRun.attempts[0];
@@ -1198,12 +1261,98 @@ try {
     assert.equal(second.resources.cumulative.agentInvocations, 29);
     assert.equal(preview(plan, "base", "approval").resources.canStart, false);
     authorize(second);
-    await execute(2, second, []);
-    const gate = evaluate(plan, { staticBase: "base", supplement: "decision", osv: noDependencies(plan, "fixture", plan.integrity) });
+    const last = await execute(2, second, []);
+    let osv;
+    if (moved) {
+      await installProvider(plan, "osv", plan.integrity, f.fetch);
+      const dir = fs.mkdtempSync(path.join(P, "osv-"));
+      put(dir, "osv.json", rawOsv(candidate));
+      put(dir, "osv-context.json", { planDigest: plan.integrity, network: plan.network, databaseAt: new Date().toISOString(),
+        exitCode: 0, inputs: plan.inputs, toolVersion: f.osv.version, toolDigest: f.osv.assets[0].sha256 });
+      osv = importOsv(plan, dir, plan.integrity);
+    } else osv = noDependencies(plan, "fixture", plan.integrity);
+    const gate = evaluate(plan, { staticBase: "base", supplement: "decision", osv });
     assert.equal(gate.state, "READY", JSON.stringify(gate));
     assert.equal(gate.staticAudit.usage.agentInvocations, 30);
     assert.equal(first.resources.expiresAt, second.resources.expiresAt);
     assert.equal(snapshot(originalTarget, ["."]).fingerprint, old.sourceFingerprint);
+    if (moved) {
+      const complete = { ...history, history: [...history.history, { ...last, plan: "plan", decision: "decision" }],
+        historyHead: last.runDigest };
+      assert.equal(evaluate(plan, { staticBase: "base", supplement: "decision" }).state, "BLOCKED");
+      fs.writeFileSync(report(), "changed after inspection");
+      assert.equal(evaluate(plan, { staticBase: "base", supplement: "decision", osv }).state, "BLOCKED");
+      fs.writeFileSync(report(), originalReport);
+      fs.renameSync(P, P + "-again");
+      P += "-again";
+      fs.renameSync(archive, archive + "-again");
+      archive += "-again";
+      plan = make();
+      save("new-plan", plan);
+      const options = { plan: path.join(P, "new-plan") };
+      relocate(prior.runDigest, options, false);
+      save("base", complete);
+      relocate(prior.runDigest, options, false);
+      const firstMove = "static-move-" + result.integrity + "-1.json";
+      fs.renameSync(path.join(P, firstMove), path.join(P, "hidden"));
+      const { relocation, ...withoutMove } = complete;
+      save("base", withoutMove);
+      relocate(last.runDigest, { ...options, "previous-move": "none" }, false);
+      fs.renameSync(path.join(P, "hidden"), path.join(P, firstMove));
+      save("base", complete);
+      const checked = relocate(last.runDigest, options);
+      assert.equal(checked.rounds, 2);
+      assert.deepEqual(checked.cumulative, gate.staticAudit.usage);
+      assert.equal(checked.expiresAt, first.resources.expiresAt);
+      complete.relocation = checked.relocation;
+      save("base", complete);
+      const third = preview();
+      assert.deepEqual(third.reasons, ["supplement_required"]);
+      assert(third.findingIds.includes("later"));
+      assert.equal(third.resources.cumulative.agentInvocations, 30);
+      assert.equal(preview(plan, "base", "approval").resources.canStart, false);
+      assert.equal(inspectStatic(plan, "base", "decision").state, "BLOCKED");
+      assert.deepEqual(inspectStatic(plan, "base", undefined, [], new Date(checked.expiresAt)).reasons, ["stale_baseline"]);
+      for (const name of ["follow-up-" + result.integrity + ".json", "plan", "round-1/review.json",
+        "round-1/tests.json", "round-2/follow-up-ticket.json", "round-1/independence", "decision", "confirmation",
+        prior.path, last.path, checked.name, "issued"]) {
+        const full = path.join(P, name);
+        fs.renameSync(full, full + ".bak");
+        assert(!preview().resources, name);
+        fs.renameSync(full + ".bak", full);
+      }
+      save("base", { ...complete, history: [], historyHead: result.integrity });
+      assert(!preview().resources);
+      save("base", complete);
+      const fork = save("follow-up-" + digest("other") + ".json", { directory: "round-1", runId: previousRun.runId });
+      assert(!preview().resources);
+      fs.unlinkSync(fork);
+      authorize(third);
+      assert(preview(plan, "base", "approval").resources.canStart);
+      const start = [gateCli, "start-followup", "--plan", options.plan, "--approve-plan", plan.integrity,
+        "--static-base", "base", "--budget", "approval", "--directory", "round-3"];
+      fs.writeFileSync(report(), "changed before start");
+      assert.equal(spawnSync(process.execPath, start).status, 1);
+      fs.writeFileSync(report(), originalReport);
+      const child = spawn(process.execPath, start);
+      const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      const next = async () => JSON.parse((await lines.next()).value);
+      try {
+        assert.equal((await next()).status, "started");
+        for (const event of [launch("x"), end("x")]) {
+          child.stdin.write(JSON.stringify(event) + "\n");
+          assert((await next()).accepted);
+        }
+        save("round-3/review.json", { reviewer: "agent-x", deltaDigest: third.delta.deltaDigest, newFindings: [] });
+        save("round-3/tests.json", { deltaDigest: third.delta.deltaDigest });
+        fs.writeFileSync(report(), "changed before finish");
+        child.stdin.write('{"event":"finish"}\n');
+        assert.equal((await next()).stopReason, "review_or_binding_unverified");
+      } finally { child.stdin.end(); }
+      fs.writeFileSync(report(), originalReport);
+      assert(!preview().resources);
+      return;
+    }
     save("base", { ...history, historyHead: digest("wrong") });
     assert.deepEqual(preview().reasons, ["invalid_follow_up_history"]);
     save("base", base);

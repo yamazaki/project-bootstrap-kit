@@ -4,6 +4,12 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.34.0 事前依頼型の監査証跡移設
+
+development の通常の state scan・plan で採用面ごとの security-gate/SKILL.md、scripts/{security-lib,security-gate,audit-run}.mjs、references/commands.md と共通の docs/SECURITY_ASSURANCE.md を一緒に確認し、apply・再 scan。state がなければ固有編集を保って手動統合する。profile と設定変更は不要。復旧時は配布ファイル・state・baseline を一緒に戻し、監査資料と移設履歴は維持する。旧ツールでは移設後の補完を続けない。
+
+既存の旧パス利用は変更不要。v0.29.0 以降の正式受領後に旧パスを失った場合は、原本を変更せず更新版の security-gate/references/commands.md「Relocate accepted static evidence」に従う。候補内のツール更新も差分に含める。旧計画の outputRoot に対応する現在の場所と、追加確認の全履歴を持つ専用の出力先を指定する。別送値や履歴の一意性が確認できなければ補完を止める。事後受領の初回保管先要件は従来どおり。
+
 ## v0.33.0 事後受領と依存DBの鮮度
 
 development の通常の state scan・plan で両利用面の security-gate/scripts/security-lib.mjs、security-gate.mjs、references/commands.md と docs/SECURITY_ASSURANCE.md の差分を確認し、apply・再 scan する。state がなければ手動統合。profile 更新は不要。復旧時はファイルと state・baseline を一緒に戻し、履歴に追記する。

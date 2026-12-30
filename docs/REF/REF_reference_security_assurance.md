@@ -26,3 +26,11 @@ public配布前には更新したexact export manifestから生成したcandidat
 - 独立性と作業停止の実態は親の外でも確認する。通知未着時は progress の pendingIds と担当側の原記録を照合する。サービス制限の復旧待ちを人間待ちへ置き換えない。課金停止や担当のキャンセルは実行側の責務。端末スリープ、親の喪失、未完了、履歴不整合時は証跡を保全して止める。
 
 開始前の timeWindow は全体なら readiness、追加なら inspect-static --budget の resources で確認する。例として残り300秒・見積900秒なら renew_plan_and_reapprove で開始不可。新計画で差分と承認を結び直す。委託元の期限なら依頼票を更新し直す。旧上限1800秒・実測1616.043秒なら残り183.957秒、共有予算として承認できるのは183秒。待機の前後も絶対期限は固定する。
+
+## 旧保管先が存在しない場合
+
+事前依頼して正式受領した監査では security-gate/references/commands.md「Relocate accepted static evidence」に従う。旧出力先と同じ相対配置を持つ現在の場所を --archive-root に渡し、比較計画の出力先で履歴を管理する。保管領域は正規の絶対パスを使い、端末移行時も元のパス形式を解釈できる環境と Git のモード・履歴を維持する。移設前の処理は不要。実際の移動日と権限確認者は運営台帳に、照合時刻は移設記録に残す。
+
+- 追加確認なしなら --history-head は正式結果の integrity。既に追加確認済みなら別途保管した最終回の runDigest を使い、history の各回に decision と必要な decisions を指定する。--run-digest は当初の実行側親の別送値。前回の移設記録も全件引き継ぐ。
+- confirm_latest_relocation は台帳と最新記録、invalid_archive_chain は順序・末尾・過去の履歴、invalid_follow_up_history は予約・計測・判断・未計上回を照合する。終了した親の再開や予約の削除はしない。全体を復元できなければ補完を打ち切る。
+- EPIC-29 の事後受領は旧票・初回の保管先を読み、同じコードのまま OSV と今回の判断を更新する。事前依頼の移設は旧保管先へのアクセスを必要とせず、移設後の差分に新たな独立確認と承認を求める。

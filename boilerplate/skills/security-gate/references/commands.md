@@ -416,7 +416,7 @@ During a hold absolute deadlines still run. On resume report remainingSeconds as
 
 ## Planned static follow-up
 
-Use this route on the **receiver** after a full receive-static request was executed with external-static and import-cloudflare returned an accepted result. It also reads v0.29.0 originals. Keep the original receiver plan, issued preflight, accepted result, separate trusted run digest, approvals and all original files at their original private locations. Never edit, reseal or import the old report against the revised source. An executor check alone, a rejection or an unsolicited report cannot be used here.
+Use this route on the **receiver** after a full receive-static request was executed with external-static and import-cloudflare returned an accepted result. It also reads v0.29.0 originals. Keep the original receiver plan, issued preflight, accepted result, separate trusted run digest, approvals and all original files in private storage. By default the original location is required. If it changed, perform [Relocate accepted static evidence](#relocate-accepted-static-evidence) after planning and before inspection. Never edit, reseal or import the old report against the revised source. An executor check alone, a rejection or an unsolicited report cannot be used here.
 
 1. Confirm the original request, trusted result digest, auditor identities, authorization, exclusions, limits and remaining time against the private records. Finish all fixes, tests, kit updates and builds. Commit the candidate, including regression sources. Include the gate update itself in the independent review. Keep private records outside the repository. Use a clean candidate checkout with verifiable ancestry. Keep the security boundary, full scope and provider pins unchanged. Only resource settings may differ. In the examples G points to the updated security-gate.mjs and P is a private directory (0700). Keep the offline database options for offline scans as shown at the top of this document.
 2. Put unchanged copies of the original receiver plan and accepted result in P if necessary. All names inside base.json, --static-base, --supplement and evidence references are relative to P. The old result still points to the original report directory. In base.json use the independently confirmed parent digest.
@@ -529,6 +529,35 @@ Use one private output root for the chain. Preserve each immutable plan, ticket,
 ```
 
 Use this updated --static-base for every operation. Reconcile the complete history with independent parent logs, especially when moving storage. Inspect again, obtain a new authorization bound to the new head and review all findingIds including prior new findings. Earlier approvals cannot clear past overruns. A local follow-up-<previous>.json reserves one successor. Keep it even after interruption. Never delete it to retry. An incomplete or unaccounted round requires reconciliation and a new full baseline if continuity cannot be established. A final decision covers only the reviewed candidate.
+
+### Relocate accepted static evidence
+
+Use this receiver procedure **after** a move, including a backup restore or computer replacement. No pre-move export, old directory, symlink, resealing or reimport is needed. It applies to planned full audits (v0.29.0 originals included). The retrospective Refresh OSV route below still needs its initial root.
+
+1. Stop writers and retire all other writable copies. The authorized owner must check the custody, identities, original request, accepted result integrity, separately delivered parent runDigest, approvals, all runs, outstanding reservations and latest move against independent records. Reconcile backups and rule out concurrent branches. If any of these checks are uncertain, stop. A hash cannot prove authority or expose an entirely missing later copy.
+2. Set A to the **current absolute equivalent of the old receiver outputRoot**, preserving the original relative layout. For example, if the result names /old/private/audit-7/REPORT.md and outputRoot was /old/private, use A=/new/private with audit-7/REPORT.md underneath. Do not point at audit-7. Use canonical private directories (0700, restrictive ACLs), outside and separate from the candidate. Keep one dedicated writable P per audit chain, with no symlinks. Use separate project directories under central storage. A may be read-only. Copy the unchanged issued request to P/request.json and keep the old plan and result in P as in step 2 above.
+3. Move the whole existing follow-up ledger into P with relative names unchanged. Include all static-move records, reservations, round directories, associated evidence and decisions. Keep earlier comparison plans under their original names. Prepare a new base.json as above. For completed rounds include **all** history entries, including the latest, and historyHead. Each entry must also specify decision (relative path of that round's supplement and owner decision file, or explicit null only if none was issued), and decisions if the owner used a separate nonempty coverage decision array. Preserve the original confirmation files. Keep prior entries unchanged on subsequent moves. An unfinished ticket cannot be resumed by moving it.
+4. Create a fresh comparison plan as in step 2, using an unused filename. Confirm its digest and the transfer permission. Set RESULT to the trusted accepted result integrity, RUN to the independent parent digest, HEAD to RESULT if there have been no rounds, otherwise the independently confirmed last follow-up runDigest. Set PREVIOUS to none for the first move. On later moves use the separately retained last relocation digest both in PREVIOUS and in base.json as relocation. Include --decisions with current coverage choices where required.
+
+```sh
+node "$G" relocate-static --plan "$P/fixed.json" --approve-plan "$FIXED_DIGEST" \
+  --static-base base.json --request request.json --archive-root "$A" \
+  --result-digest "$RESULT" --run-digest "$RUN" --history-head "$HEAD" \
+  --previous-move "$PREVIOUS" --owner "$OWNER" --reason "$REASON" \
+  --confirm authorized-single-ledger
+```
+
+5. Check status verified, head, rounds, cumulative and expiresAt. Preserve the exclusive `static-move-<result>-<sequence>.json` record in P. Record its relocation digest independently, together with the authorized operator, actual transfer date and reason. verifiedAt is the verification time. Add or replace only relocation in a **new copy** of base.json called moved.json. For a first move without rounds it looks like this.
+
+```json
+{"plan":"old-plan.json","result":"accepted.json","runDigest":"<RUN>","relocation":"<returned relocation digest>"}
+```
+
+```sh
+node "$G" inspect-static --plan "$P/fixed.json" --static-base moved.json
+```
+
+6. Match the latest relocation digest and ledger head against independent records before each operation. Use --static-base moved.json throughout steps 3–7 above and retain relocation when extending history. Expect supplement_required for eligible changes. Obtain a fresh bound budget and independent review, regression evidence, current OSV and owner decision. Movement never renews time or transfers prior clearance. The parent rechecks at pause, resume and finish. A pending reservation blocks a new start. After completion use --supplement for that round or extend history for the next review. On mismatch restore verified copies and inspect again. Do not delete reservations or recreate missing history from estimates.
 
 ## Refresh OSV after independent follow-up (v0.30+ external material)
 
