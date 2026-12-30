@@ -1,0 +1,16 @@
+{
+  "id": "zenbou-bridge",
+  "name": "ZenBou Progress",
+  "version": "1.0.0",
+  "category": "tooling",
+  "guideline": "GUIDELINE.md",
+  "reference": null,
+  "skills": [
+    "zenbou-handoff"
+  ],
+  "supportedProjectModels": [
+    "development"
+  ],
+  "officialSources": [],
+  "preserveExistingSkills": true
+}

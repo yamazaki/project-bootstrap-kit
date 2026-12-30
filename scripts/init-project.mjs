@@ -5,6 +5,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import {
   assertTechnologyProfilesApplicable,
+  showProfileCapabilities,
   applyTechnologyProfiles,
   listTechnologyProfileIds,
   loadTechnologyProfile,
@@ -32,6 +33,9 @@ function usage() {
   node scripts/init-project.mjs --accept-adoption-manual-merge <plan> --path <path> --reason <reason>
 
 Options:
+  Optional ZenBou (development): omit to keep defaults, --technology-profile zenbou-bridge for progress,
+  also --technology-profile zenbou-assurance for evidence. Separate local consent required.
+  Local receipt only. Requires verified Bridge CLI v2, project binding and explicit event consent.
   --adopt-existing              Create a non-destructive adoption plan for a non-empty, unadopted Git repository
   --apply-adoption-plan <path>  Apply a reviewed adoption plan
   --apply-safe-only             Apply only ADD entries and keep formal adoption pending
@@ -297,6 +301,7 @@ try {
     throw new Error(`Project Model ${projectModel.id} does not accept Technology Profiles`);
   }
   assertTechnologyProfilesApplicable(profilesDir, technologyProfiles, projectModel.id);
+  if (operation !== "adopt-existing") showProfileCapabilities(rootDir, technologyProfiles);
   for (const profileId of technologyProfiles) {
     loadTechnologyProfile(profilesDir, profileId);
   }

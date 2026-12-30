@@ -4,6 +4,41 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.32.0 任意の ZenBou 連携
+
+v0.32.0 の clean な kit で実行する。development 専用。未指定なら現在の選択を維持し、導入も端末設定も行わない。新規は通常の init-project.mjs に進捗だけなら `--technology-profile zenbou-bridge`、検査証跡も扱うならさらに `--technology-profile zenbou-assurance` を指定する。
+
+**端末での再同意が必要。** ZenBou CLI 契約2（8.09r〜u）、イベント schema 1 を使用する。進捗は progress.changed、証跡を追加すると要求・受領・正式判定・個別失効も選べる。受信能力と本人の許可の共通部分だけを端末の Bridge に渡す。外部同期を有効にしない。未選択なら Bridge を起動しない。
+
+### 旧開発版からの移行
+
+1. 旧発行、旧MCP、常駐、ホーム共有を別々に停止。未確認の受付を照合し、旧台帳と同意を保護領域へバックアップする。同じ対象で両版を並行稼働しない。
+2. 本人が ZenBou 側で登録先を確認し、対象 Git ルートで案件を登録する。旧受信箱を保全する場合は ZenBou の legacy-preview と migrate の手順に従う。Kit は移行を自動実行しない。
+3. 更新時は両 surface で profile の全ファイルと同名の独自編集を確認する。CLI だけの部分更新や旧コマンドとの混用を避ける。旧 instance 文字列から ID を推測しない。旧設定は発行停止となり、旧進捗設定にも実行パスの新規指定が必要。
+4. 端末で stop、preview-progress または preview-evidence、本人確認、enable の順に進める。登録変更や再 clone も再確認する。旧同意、未配送分、結果不明分は引き継がず再送しない。照合不能時は通常開発と必須検査を継続し、連携は停止する。
+5. 切戻しは両版の発行と常駐を停止し、未処理と両台帳を保全してから行う。旧版の同意やキューを復活させない。複数登録を識別できない版で連携を再開しない。
+
+### プロファイルの追加
+
+既存案件は schema 2 が前提。旧案件は先に通常の --scan と移行計画のレビューを済ませる。未適用の既存 Git は --adopt-existing を使う。従来の technology-profiles feature は共通スキルも更新するため、この連携には使わない。
+
+専用ブランチなどに導入前の状態を保全する。次の例で PROJECT は対象 Git ルート、PRIVATE はリポジトリ外の専用ディレクトリ。先に進捗を導入し、証跡も選ぶときだけ ID を zenbou-assurance に変えて別の差分として繰り返す。
+
+```sh
+ID=zenbou-bridge
+U=scripts/upgrade-project.mjs
+node "$U" --target "$PROJECT" --update-technology-profiles --add "$ID" --reason "節目の記録" --dry-run
+node "$U" --target "$PROJECT" --update-technology-profiles --add "$ID" --reason "節目の記録" --apply
+node "$U" --target "$PROJECT" --scan --plan-output "$PRIVATE/$ID.json"
+# 未配置の新規ファイルを確認して1件ずつ受け入れる例
+node "$U" --accept-path-decision "$PRIVATE/$ID.json" --path "$REVIEWED_PATH" --decision add --reason "新規配置を確認" --confirm
+# INDEX / ADOPTION 等も個別に判断した後
+node "$U" --target "$PROJECT" --apply-plan "$PRIVATE/$ID.json"
+node "$U" --target "$PROJECT" --scan --plan-output "$PRIVATE/$ID-check.json"
+```
+
+登録だけでは配置されない。独自編集は手元で統合して manual-merged を使い、保留や競合を一括承認しない。スキル本体・同名ファイル・security-gate の出所と差分を確認する。端末操作は[進捗](./profiles/zenbou-bridge/GUIDELINE.md)と[証跡](./profiles/zenbou-assurance/GUIDELINE.md)を参照。解除は stop、必要な受信枠の閉鎖、invalidate、remove の順。配布分も戻す場合は導入専用差分だけを state・baseline・履歴と一緒に逆適用する。以降の変更と競合したら自動で戻さず、端末停止を維持して別途統合する。state 単体の手編集や検査履歴の削除は禁止。
+
 ## v0.31.0 正式依頼後の差分補完と監査時間の管理
 
 新規の委託監査では受領側と実行側を揃えて更新する。期限のない旧依頼票は新たに実行する前に再発行する。正式受領済みの旧結果には追記しない。開始前に readiness または inspect-static --budget で timeWindow を確認し、承認待ちからの再開時は残作業の秒数も確認する。

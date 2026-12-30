@@ -58,6 +58,9 @@ const SKILL_README_ENTRIES = [
 ];
 
 function assertStatelessTarget(ctx) {
+  if (ctx.technologyProfiles.some(id => ["zenbou-bridge", "zenbou-assurance"].includes(id))) {
+    throw new Error("ZenBou requires reviewed path decisions. Migrate to schema 2 with --scan first, then use --update-technology-profiles and --scan.");
+  }
   if (fs.existsSync(path.join(ctx.targetRoot, "docs", "BOOTSTRAP_STATE.json"))) {
     throw new Error("technology-profiles feature does not update bootstrap state. Use --update-technology-profiles --add <id> --reason <text> [--apply], then --scan and --apply-plan. Schema 1 must complete metadata migration first.");
   }

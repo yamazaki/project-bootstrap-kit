@@ -57,6 +57,8 @@ docs/TECHNOLOGY/
 - schema 2での追加は `--update-technology-profiles --add <id> --reason <text>`をpreview / applyして選択を登録し、通常scan / planで文書・skillを受け入れる。追跡外profileの修復も同じ経路を使う（SPEC_006参照）
 - stateなし旧projectだけ `technology-profiles` upgrade featureを使用できる。schema 1は先にmetadata移行する
 
+requiresProfiles に列挙した ID は選択済みの集合に必要とし、自動選択しない。preserveExistingSkills が true の profile は直接配置時に差異のある既存 skill を SKIP(KEEP) とする。節目連携（SPEC_011）の既存案件への追加はパス別の判断ができる schema 2 を使う。旧 feature では見送り、移行方法を表示する。
+
 ## 7. 継続更新
 
 - profileの共通文書をプロジェクト固有事情で直接変更せず、差異は `ADOPTION.md` に記録する

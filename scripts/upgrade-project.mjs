@@ -61,6 +61,9 @@ Options:
   --accept-path-decision <path>  Record a reviewed state-upgrade path decision
   --update-path-state            Change ownership/path state without editing the manifest directly
   --update-feature-state         Change feature state with reason and evidence
+  Optional ZenBou (development): omit to keep defaults, --add zenbou-bridge for progress,
+  also --add zenbou-assurance for evidence. Separate local consent required.
+  Local receipt only. Requires verified Bridge CLI v2, project binding and explicit event consent.
   --update-technology-profiles   Register profile additions in schema 2 state (preview by default)
   --add <profile-id>             Repeatable profile addition for --update-technology-profiles
   --ai-surface <value>           codex | claude | rovo | both

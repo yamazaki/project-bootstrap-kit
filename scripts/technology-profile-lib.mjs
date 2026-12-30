@@ -55,6 +55,10 @@ function validateProfile(profile, profileId) {
       throw new Error(`Technology profile ${profileId} has an invalid skill id: ${skillName}`);
     }
   }
+  if (profile.requiresProfiles !== undefined && (!Array.isArray(profile.requiresProfiles) ||
+      profile.requiresProfiles.some(id => typeof id !== "string" || !/^[a-z0-9][a-z0-9-]*$/u.test(id) || id === profileId))) {
+    throw new Error(`Technology profile ${profileId} has invalid requiresProfiles`);
+  }
   if (profile.supportedProjectModels !== undefined) {
     if (!Array.isArray(profile.supportedProjectModels) || profile.supportedProjectModels.length === 0) {
       throw new Error(`Technology profile ${profileId} has invalid supportedProjectModels`);
@@ -71,9 +75,31 @@ function validateProfile(profile, profileId) {
   return profile;
 }
 
+export function showProfileCapabilities(rootDir, ids) {
+  if (!ids.includes("zenbou-bridge")) return;
+  const file = path.join(rootDir, "profiles/zenbou-bridge/skills/zenbou-handoff/capabilities.json");
+  const capabilities = JSON.parse(readText(file));
+  const mode = ids.includes("zenbou-assurance") ? "evidence" : "progress";
+  console.log(`[ZenBou] ${capabilities[mode].notice} 配置だけでは送信されません。`);
+  console.log(`[ZenBou] CLI契約2・端末内受付の候補: ${capabilities[mode].events.join(", ")}。対応照会と本人同意が必要です。旧設定・照合不能時は配送停止。`);
+}
+
+function skillStatus(profile, source, target) {
+  if (!fs.existsSync(target)) return "ADD";
+  if (hashDirectory(source) === hashDirectory(target)) return "SKIP(SAME)";
+  return profile.preserveExistingSkills ? "SKIP(KEEP)" : "UPDATE";
+}
+
+function checkProfileDependencies(profile, ids) {
+  for (const required of profile.requiresProfiles ?? []) {
+    if (!ids.includes(required)) throw new Error(`Technology profile ${profile.id} requires ${required}`);
+  }
+}
+
 export function assertTechnologyProfilesApplicable(profilesDir, profileIds, projectModelId) {
   for (const profileId of [...new Set(profileIds)]) {
     const profile = loadTechnologyProfile(profilesDir, profileId);
+    checkProfileDependencies(profile, profileIds);
     const supported = profile.supportedProjectModels ?? ["development"];
     if (!supported.includes(projectModelId)) {
       throw new Error(`Technology profile ${profileId} is not applicable to Project Model ${projectModelId}`);
@@ -295,6 +321,7 @@ export function getTechnologyProfileStatuses({
 }) {
   const selectedIds = [...new Set(profileIds)];
   const profiles = selectedIds.map((profileId) => loadTechnologyProfile(profilesDir, profileId));
+  for (const profile of profiles) checkProfileDependencies(profile, selectedIds);
   const timestamp = "<apply-time>";
   const results = [];
   const profileStatuses = new Map();
@@ -352,11 +379,7 @@ export function getTechnologyProfileStatuses({
           const targetSkill = path.join(skillRoot, skillName);
           results.push({
             label: `${path.relative(targetRoot, targetSkill)}/`,
-            status: !fs.existsSync(targetSkill)
-              ? "ADD"
-              : hashDirectory(sourceSkill) === hashDirectory(targetSkill)
-                ? "SKIP(SAME)"
-                : "UPDATE",
+            status: skillStatus(profile, sourceSkill, targetSkill),
           });
         }
       }
@@ -375,6 +398,7 @@ export function applyTechnologyProfiles({
 }) {
   const selectedIds = [...new Set(profileIds)];
   const profiles = selectedIds.map((profileId) => loadTechnologyProfile(profilesDir, profileId));
+  for (const profile of profiles) checkProfileDependencies(profile, selectedIds);
   const timestamp = appliedAt || nowTimestamp();
   const results = [];
   const addedBaseFiles = new Set();
@@ -403,11 +427,7 @@ export function applyTechnologyProfiles({
         const sourceSkill = path.join(sourceSkillsDir, skillName);
         for (const skillRoot of getSkillTargets(aiSurface, targetRoot)) {
           const targetSkill = path.join(skillRoot, skillName);
-          const status = !fs.existsSync(targetSkill)
-            ? "ADD"
-            : hashDirectory(sourceSkill) === hashDirectory(targetSkill)
-              ? "SKIP(SAME)"
-              : "UPDATE";
+          const status = skillStatus(profile, sourceSkill, targetSkill);
           if (status === "ADD" || status === "UPDATE") {
             if (fs.existsSync(targetSkill)) fs.rmSync(targetSkill, { recursive: true, force: true });
             ensureDir(targetSkill);

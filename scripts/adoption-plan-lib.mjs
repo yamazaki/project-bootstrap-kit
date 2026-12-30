@@ -1,3 +1,4 @@
+import { showProfileCapabilities } from "./technology-profile-lib.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -157,6 +158,7 @@ export function createAdoptionPlan({ rootDir, initScript, targetRoot, projectMod
     plan.managedFingerprint = planFingerprint(plan, targetRoot);
     fs.writeFileSync(outputPath, `${JSON.stringify(plan, null, 2)}\n`, "utf8");
     printPlan(plan, outputPath, showExtras);
+    showProfileCapabilities(rootDir, plan.options.technologyProfiles);
     return { plan, outputPath };
   } finally { fs.rmSync(tempParent, { recursive: true, force: true }); }
 }
@@ -459,6 +461,7 @@ export function applyAdoptionPlan({ rootDir, planPath, safeOnly }) {
   const resolved = path.resolve(planPath);
   const plan = readJson(resolved);
   const { targetRoot, snapshot } = validatePlanStructure(plan, resolved, rootDir);
+  showProfileCapabilities(rootDir, plan.options.technologyProfiles);
   const warnings = validateDecisions(plan, targetRoot, safeOnly);
   for (const warning of warnings) console.warn(`[WARN] ${warning}`);
   if (!safeOnly) { validateCleanKit(plan, rootDir); validateSnapshotAgainstCurrentKit(plan, resolved, rootDir); }

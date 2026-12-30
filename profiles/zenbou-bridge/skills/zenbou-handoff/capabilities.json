@@ -1,0 +1,11 @@
+{
+  "contractVersion": 2,
+  "progress": {
+    "events": ["progress.changed"],
+    "notice": "進捗のみ。検査資料にはアクセスしません。"
+  },
+  "evidence": {
+    "events": ["progress.changed", "assurance.required", "assurance.received", "assurance.evaluated", "assurance.invalidated"],
+    "notice": "進捗と検査証跡。正式判定は既存の gate で再照合します。"
+  }
+}

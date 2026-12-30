@@ -69,4 +69,36 @@ try {
   assert(!fs.existsSync(path.join(target, ".security-tools")));
   assert(!fs.existsSync(path.join(target, ".agents/skills/security-audit")));
   console.log("[OK] both security profiles are tracked via normal state addition without external installation");
+  const statePath = path.join(target, "docs/BOOTSTRAP_STATE.json");
+  const localSkill = path.join(target, ".agents/skills/zenbou-handoff/SKILL.md");
+  assert(!fs.existsSync(localSkill));
+  const agents = fs.readFileSync(path.join(target, "AGENTS.md"));
+  fs.mkdirSync(path.dirname(localSkill), { recursive: true });
+  fs.writeFileSync(localSkill, "Local handoff instructions");
+  for (const id of ["zenbou-bridge", "zenbou-assurance"]) {
+    const args = ["--target", target, "--update-technology-profiles", "--add", id, "--reason", "review optional handoff"];
+    const before = read(statePath);
+    const notice = output => {
+      assert.match(output, /CLI契約2/);
+      assert.match(output, /progress.changed/);
+      assert.equal(output.includes("assurance.evaluated"), id === "zenbou-assurance");
+    };
+    notice(cli([...args, "--dry-run"]));
+    assert.deepEqual(read(statePath), before);
+    notice(cli([...args, "--apply"]));
+    const added = read(statePath);
+    assert.deepEqual(added.project.technologyProfiles, [...before.project.technologyProfiles, id]);
+    assert.deepEqual(added.history.at(-1).added, [id]);
+    notice(cli([...args, "--apply"]));
+    assert.deepEqual(read(statePath), added);
+    accept(target, id + ".json");
+    notice(cli(["--target", target, "--scan", "--plan-output", path.join(temp, id + "-check.json")]));
+    assert.deepEqual(fs.readFileSync(path.join(target, "AGENTS.md")), agents);
+    assert.equal(fs.readFileSync(localSkill, "utf8"), "Local handoff instructions");
+    for (const surface of [".agents", ".claude"]) {
+      assert(fs.existsSync(path.join(target, surface, "skills/zenbou-handoff/handoff.mjs")));
+      assert.equal(fs.existsSync(path.join(target, surface, "skills/zenbou-evidence/verify.mjs")), id === "zenbou-assurance");
+    }
+  }
+  console.log("[OK] optional progress and evidence upgrades preview separately, preserve local skills and rerun CURRENT");
 } finally { fs.rmSync(temp, { recursive: true, force: true }); }

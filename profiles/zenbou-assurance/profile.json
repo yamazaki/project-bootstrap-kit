@@ -1,0 +1,19 @@
+{
+  "id": "zenbou-assurance",
+  "name": "ZenBou Assurance",
+  "version": "1.0.0",
+  "category": "tooling",
+  "guideline": "GUIDELINE.md",
+  "reference": null,
+  "skills": [
+    "zenbou-evidence"
+  ],
+  "supportedProjectModels": [
+    "development"
+  ],
+  "officialSources": [],
+  "requiresProfiles": [
+    "zenbou-bridge"
+  ],
+  "preserveExistingSkills": true
+}

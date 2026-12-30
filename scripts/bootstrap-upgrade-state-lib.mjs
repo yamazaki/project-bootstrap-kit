@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadProjectModelCatalog, resolveProjectModel } from "./project-model-lib.mjs";
-import { assertTechnologyProfilesApplicable } from "./technology-profile-lib.mjs";
+import { assertTechnologyProfilesApplicable, showProfileCapabilities } from "./technology-profile-lib.mjs";
 import {
   copyDistributionTree,
   copyEntry,
@@ -228,6 +228,7 @@ export function scanStateUpgrade({ rootDir, targetRoot, planOutput }) {
     for (const item of plan.paths.filter((entry) => entry.state !== "CURRENT")) console.log(`[${item.state}] [${item.ownership}] ${item.path} allowed=${item.allowedDecisions.join(",")}`);
     for (const item of plan.paths.filter((entry) => entry.ownershipRecoveryCandidate)) console.log(`[OWNERSHIP_RECOVERY] [${item.ownership}->kit-managed] ${item.path} (matches accepted upstream; use --update-path-state)`);
     if (plan.humanRecordCorrection) console.log("[CORRECTION] Replace the v0.8.2 synthetic timestamp in human-readable adoption records.");
+    showProfileCapabilities(rootDir, plan.options.technologyProfiles);
     console.log(`Plan file: ${outputPath}`);
     return { plan, outputPath };
   } finally { fs.rmSync(tempParent, { recursive: true, force: true }); }
@@ -447,6 +448,7 @@ export function applyStateUpgrade({ rootDir, planPath }) {
   const resolved = path.resolve(planPath);
   const plan = readJson(resolved);
   const { targetRoot, state, contract } = validatePlan(plan, resolved, rootDir);
+  showProfileCapabilities(rootDir, plan.options.technologyProfiles);
   for (const warning of validateDecisions(plan)) console.warn(`[WARN] ${warning}`);
   const kitGit = getKitGitMetadata(rootDir);
   if (!kitGit.clean || kitGit.commit !== plan.kit.commit) throw new Error("State upgrade apply requires the clean kit HEAD used to create the plan.");
@@ -550,6 +552,7 @@ export function updateTechnologyProfiles({ rootDir, targetRoot, addProfiles, rea
   const previous = state.project.technologyProfiles;
   const next = [...new Set([...previous, ...addProfiles])];
   assertTechnologyProfilesApplicable(path.join(rootDir, "profiles"), next, model.id);
+  showProfileCapabilities(rootDir, next);
   for (const warning of reasonWarnings(nextReason, "technology profiles")) console.warn(`[WARN] ${warning}`);
   const added = next.filter((id) => !previous.includes(id));
   if (!apply || added.length === 0) return { previous, next, added, applied: false };

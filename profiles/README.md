@@ -27,3 +27,7 @@ profiles/<profile-id>/
 - profileを更新する場合はversionを上げ、直前versionの文書を `history/` に残す
 - project固有差分はprofileへ直接混ぜず、適用先の `docs/TECHNOLOGY/ADOPTION.md` に残す
 - 実secret、実URL、個人情報、顧客名、テナント固有値を含めない
+
+## 任意の節目連携
+
+development で[進捗記録](./zenbou-bridge/GUIDELINE.md)を選択した場合に限り、[検査証跡](./zenbou-assurance/GUIDELINE.md)を追加できる。どちらも端末での別途の同意が必要。導入は [UPGRADE_GUIDE](../UPGRADE_GUIDE.md) を参照。

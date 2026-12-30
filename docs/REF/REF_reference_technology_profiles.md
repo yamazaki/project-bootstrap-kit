@@ -169,3 +169,9 @@ Cloudflareのlimits、pricing、Wrangler、runtime仕様は変動するため、
 ## 標準セキュリティtooling
 
 `security-audit-cloudflare`と`security-dependencies-osv`はdevelopment向けの任意tooling profile。共通security-gateは未選択でも不足を案内する。profile配置と外部tool installは別工程。Mantisは通常の未導入確認に含めない。詳細は配布先のSECURITY_ASSURANCE文書を参照する。
+
+## 任意の節目連携
+
+[契約](../SPEC/SPEC_011_milestone_events.md)と[導入・解除](../../UPGRADE_GUIDE.md)を参照。development の zenbou-bridge に zenbou-assurance を追加できる。requiresProfiles は同時に選択済みである必要がある profile ID の配列。暗黙に追加しない。preserveExistingSkills が true なら profile 直接配置時に内容の異なる既存 skill を保留する。既存案件は schema 2 のパス別判定を利用する。
+
+ZenBou CLI 契約2 とイベント schema 1 を使用する。選択時の一覧は候補に限る。実際の許可は Git ルートごとに端末上で接続先・案件の両登録 ID と種別を照合した後に設定する。旧設定から暗黙に配送しない。
