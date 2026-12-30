@@ -4,6 +4,14 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.36.0 差分補完の外部委託
+
+development の通常の state scan・plan で各利用面の security-gate/SKILL.md、references/commands.md、scripts 配下の security-gate.mjs・security-lib.mjs・audit-run.mjs・resource-control.mjs と新規 external-followup.mjs、共通の docs/SECURITY_ASSURANCE.md を一緒に確認し、apply・再 scan。state がなければ固有編集を保って手動統合する。旧版からまとめて更新する場合は resource-control.mjs 等の既存の依存ファイルも含める。profile 追加は不要。旧版へ戻す場合は配布物、state、baseline を一緒に復旧し、外部予約と履歴を保全する。旧版で外部受領した履歴の継続や予約のやり直しはできない。
+
+従来の受領側実行はそのまま使える。v0.29.0 で受領し v0.34.0 で移設した案件では最新の relocation を維持し、候補内の更新も含めて再計画する。新経路は独立した監視・署名、全派遣を事前に制御できる実行環境、単一使用の台帳と隔離テストを用意できる場合だけ選ぶ。security-gate/references/commands.md「Delegated follow-up with a separate controller」に従う。
+
+委託する場合は、発行前に監視者の署名付き qualification を budget に追加する。全派遣と実費の独立計測、権限と鍵の分離が確認できない環境は対象外。監視サービスや各 AI の適合認定は同梱しない。auditResources.maxTokens を設定した案件は外部委託に未対応。上限を外さず従来の受領側主導を使う。受領応答が失われた場合は lookup-followup で照合し、自動再実行しない。
+
 ## v0.35.0 外部静的監査の実施環境
 
 通常の state scan・plan で採用面の security-gate の SKILL.md、references/commands.md、scripts/{security-lib,security-gate,audit-run,resource-control}.mjs と docs/SECURITY_ASSURANCE.md を確認し、apply 後に再 scan。state がなければ固有編集を保って手動統合する。既存の .agents/skills 配置を利用できる。初期化 CLI の選択肢は変わらない。

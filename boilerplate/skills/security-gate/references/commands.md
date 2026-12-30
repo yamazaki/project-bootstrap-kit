@@ -589,6 +589,89 @@ node "$G" inspect-static --plan "$P/fixed.json" --static-base moved.json
 
 6. Match the latest relocation digest and ledger head against independent records before each operation. Use --static-base moved.json throughout steps 3–7 above and retain relocation when extending history. Expect supplement_required for eligible changes. Obtain a fresh bound budget and independent review, regression evidence, current OSV and owner decision. Movement never renews time or transfers prior clearance. The parent rechecks at pause, resume and finish. A pending reservation blocks a new start. After completion use --supplement for that round or extend history for the next review. On mismatch restore verified copies and inspect again. Do not delete reservations or recreate missing history from estimates.
 
+### Delegated follow-up with a separate controller
+
+Use this optional route after planned static inspection, including after relocation. The local start-followup route stays available for local budgets. Use updated trusted kit scripts on both sides. The controller can serve any qualified service. No GUI, messaging provider, orchestrator, account credentials or live link to the receiver is required by the protocol.
+
+**Trust boundary.** An independent controller must mediate every agent launch, including the coordinating agent, descendants, batch members and retries. It must block unreserved dispatch, independently observe actual completions, costs and isolation, and enforce one grant per request in durable storage. A separate trusted observer signs the permit and final observation. Keep its signing key, authoritative log and controller storage inaccessible to the agent, checkout and test process. Never sign the agent's own report on trust. A hook that can fail open, delegated work hidden by a service, or an editable log cannot qualify. Without this infrastructure stop before issue. The kit verifies evidence and meters events. It does not provide a service interceptor, isolation runtime, identity authority or global lock across copied machines.
+
+**Wire format.** JSON files are UTF-8. New commands return one JSON value on stdout except for the live JSON-lines session. Input errors exit 1 with a BLOCKED reason on stderr. Incomplete sessions exit 2 and retain their reservation. Use a private umask, new files, and authenticated transfer. Hash files as exact bytes with SHA-256 (lowercase hex). For JSON object digests and signatures use the UTF-8 bytes of JSON.stringify(canonical(body)) from security-lib.mjs (recursively sorted keys, array order unchanged, no trailing newline). Sign the body excluding signature using Ed25519 and append a base64 signature. The public key is base64 DER SPKI. Never put a private key in a request. Use UTC ISO timestamps, integer yen, and stable opaque IDs for people, services and attempts (1–128 ASCII letters, digits, underscores, dots or hyphens, first character alphanumeric).
+
+**1. Receiver.** Inspect the complete baseline, current checkout and any relocation chain as above. Collect the operator's explicit approval of the bound budget, identities, disclosure, exact test suite and isolation together. Add delegation to the existing shared or separate budget. Use only seconds, agentInvocations and additionalCostYen in estimate. Include the coordinator and at least one independent reviewer in the estimate and limits. Use the same --decisions throughout where applicable.
+
+```json
+{"delegation":{"service":"service-id","coordinator":"audit-lead","developer":"dev-id","receiver":"intake-id","observerKey":"<trusted public key>","suiteDigest":"<approved suite hash>","contextDigest":"<approved context hash>"}}
+```
+
+Add a separate qualification object to the same budget before issue. Its signed body has kind external-followup-qualification-v1, eligible true, planDigest (receiver plan integrity), previous and deltaDigest from inspection, scopeDigest (digest of the delegation object), environmentDigest (digest of the verified product, version, configuration and execution environment), verifiedAt and expiresAt, and the nine evidence hashes named in step 2. Use the approved observer key and the signature encoding above. Verify the actual environment, key and permissions again before launch. The grant must match those nine hashes. The request binds environmentDigest, checksDigest and the earlier expiry. Changed conditions require renewed verification. A provider name or self-report never qualifies.
+
+A configured auditResources.maxTokens is unsupported for delegated work. Keep the cap. Use local start-followup with its ordinary approval and serial reservations when appropriate. For a delegation budget, inspect-static returns resources.canStart false with action external_max_tokens_unsupported or qualification_unverified for these blockers. Do not issue on a false result. The external controller also refuses a capped request before marking it used.
+
+The context is a reviewed file with only necessary finding details, prior code or comparisons, allowed tests, sandbox requirements and impact assumptions. Include the exact approved test inputs and invocation in the suite or its manifest. Strip credentials and private history from transfers. Supply a clean, independent checkout matching the approved commit and fingerprint. Do not grant access to the receiver ledger. If the source cannot be shared safely, stop. Set B to the current base filename (including relocation if present), P to the private receiver output root and G to the trusted CLI.
+
+```sh
+node "$G" inspect-static --plan "$P/fixed.json" --static-base "$B" --budget budget.json
+node "$G" issue-followup --plan "$P/fixed.json" --approve-plan "$FIXED_DIGEST" \
+  --static-base "$B" --budget budget.json --directory round-01 > "$P/request-01.json"
+```
+
+The exclusive receiver reservation contains the request. Preserve its integrity separately as Q. Send the request, approved context and source through the authorized channel. The request carries the delta, finding IDs, policy and approval digests, previous head, relocation digest, limits and earliest absolute expiry (epoch ms). It omits old evidence, receiver paths and private approval text. If transfer fails recover the existing request from the reservation. Never delete it to retry.
+
+**2. Executor.** Set E to a canonical private controller root outside the independent checkout T. The protected observer verifies the request against Q, atomically consumes its runId for the single authorized controller and supplies permit.json. The signed body has kind external-followup-permit-v1, requestDigest Q, rootDigest (SHA-256 of the canonical E path string), and the following evidence references as SHA-256 values. Each must identify a successful independently verified check.
+
+- recognition, independence, parentMeasurement, originalPreservation
+- allDispatches, failClosed, singleLedger, isolatedRegression, noReceiverAccess
+
+Include costConfirmation following the executor spending contract with role executor, checkedBy, ref, planDigest Q, surface equal to delegation.service, checkedAt on or after issue, expiresAt, limitYen equal to the authorized maximum, contractCovered, meteredBlocked and autoPurchaseBlocked all true. The earlier of permit cost expiry and request expiry must cover execution. This generic service identifier does not change the registered product rules for full static audits.
+
+```sh
+node "$G" start-external-followup --request "$E/request.json" --request-digest "$Q" \
+  --target "$T" --output-root "$E" --context "$E/context.json" --permit "$E/permit.json"
+```
+
+Wait for started. Use the existing send/end protocol with an additional parentId in each send. The first dispatch has role coordinator and parentId null. Each later dispatch specifies the still-open parent attempt id. Reserve each dispatch before launch. Report the real outcomes including refused calls. End children before parents. A distinct successful review attempt must identify the reviewer. Do not count a batch as one call. Account for model usage separately from agent launches. Unknown costs, hidden delegation, loss of the controller and unapproved scope must stop work. There is no pause exemption in this route. The non-AI controller performs final validation. All AI work including drafting and critique must finish inside the meter.
+
+```jsonl
+{"event":"send","id":"lead","parentId":null,"role":"coordinator","retry":false,"reserveYen":0,"reserveSeconds":300}
+{"event":"send","id":"r1","parentId":"lead","role":"review","retry":false,"reserveYen":0,"reserveSeconds":200}
+{"event":"end","id":"r1","agentId":"independent","outcome":"success","costYen":0}
+{"event":"end","id":"lead","agentId":"audit-lead","outcome":"success","costYen":0}
+{"event":"finish"}
+```
+
+Before finish the controller stores review.json, tests.json and independence.json under E/<runId> using the planned schemas above. Paths inside the evidence use the **receiver round name**, e.g. round-01/independence.json. For new findings and build outputs use proof-<lowercase-id>.txt attachments with lowercase ASCII letters, digits, underscores and hyphens only. Include every prior finding in resolutions, retaining unresolved statuses. Use only approved isolated regression with no receiver credentials or network access. Add isolated true, suiteDigest and logDigest (actual captured test log hash) to tests.json. Preserve the test log in protected custody. The CLI does not execute arbitrary test commands. Evidence files together are limited to 8 MiB before JSON encoding. Preserve ticket.json, run.json and the used marker.
+
+**3. Independent reconciliation.** The observer independently constructs the ordered dispatches array from authoritative launch records. Each entry has id, parentId, role, retry, outcome, agentId (null for an unidentified refusal) and costYen. Verify the complete interval, budgets, checkout, reviewer independence and regression log before signing. The signed body contains kind external-followup-observation-v1, requestDigest Q, runDigest from finish, dispatches, complete true, singleUse true, isolated true, suiteDigest and logDigest. No extra dispatch or missing retry is allowed.
+
+```sh
+node "$G" check-followup --request "$E/request.json" --request-digest "$Q" \
+  --target "$T" --output-root "$E" --context "$E/context.json" \
+  --observation "$E/observation.json" > "$E/return.json"
+```
+
+Deliver return.json to P after disclosure review. Transmit the confirmed external runDigest independently as RUN. The controller may perform these steps automatically using protected channels.
+
+**4. Receiver.** Recheck active permissions, the authoritative ledger and both trusted digests. Use the unchanged approved budget, plan and base.
+
+```sh
+node "$G" import-followup --plan "$P/fixed.json" --approve-plan "$FIXED_DIGEST" \
+  --static-base "$B" --budget budget.json --request-digest "$Q" \
+  --bundle return.json --run-digest "$RUN"
+```
+
+measurement_received confirms metering only. Inspect inspection.reasons, the generated decision path and run. Preserve the returned **receiver** run.runDigest independently for history, distinct from RUN. Obtain current OSV evidence, resolve outstanding findings and follow steps 6–7 above. Copy the generated decision to a new file for the actual owner approval and use that file for gate. On subsequent rounds retain the entire round including external.json, native record, owner decision and original reservation. Older gates reject the external record type. On any partial write, unknown result, failed test or incomplete run preserve all records, freeze the reservation, reconcile actual usage and stop. Never reuse an approval or automatically redispatch.
+
+#### Recover a lost import response
+
+Use the original trusted Q and R and the parent digest PREVIOUS from issue. Use the current private ledger root P. Only for lookup, --plan names the retained receiver comparison plan relative to P. Supply --receipt-digest "$H" as an optional additional check when H is already known.
+
+```sh
+node "$G" lookup-followup --output-root "$P" --plan fixed.json --previous "$PREVIOUS" \
+  --request-digest "$Q" --run-digest "$R"
+```
+
+Success returns receipt_verified with requestDigest (Q), runDigest (R), receiptDigest (H), runId, historicalOnly true and retryAllowed false. The command reads the reservation, plan, ticket, signed bundle, original decision, evidence and completion marker. Preserve the generated decision unchanged. It can check a retained round after expiry or relocation with the same relative layout. It cannot establish current eligibility, freshness, custody, revocation or ledger completeness. Always run the normal checks for current use. Missing records return receipt_unknown, mismatches receipt_mismatch and malformed digests invalid_lookup (exit 1, JSON on stderr). Never infer permission to resend, reimport, release budget or start another run. For missing Q or R recover the independent originals first.
+
 ## Refresh OSV after independent follow-up (v0.30+ external material)
 
 Use the **first** plan and accepted receipt that match the independent records, even on the tenth refresh. Only the receiver needs to perform the comparison. Preserve the private archive, including the original report, final review, proofs and build records. Verify the delivery channel, reviewer independence and original hashes against trusted records. Hashes cannot authenticate a person or detect wholesale replacement of an archive.

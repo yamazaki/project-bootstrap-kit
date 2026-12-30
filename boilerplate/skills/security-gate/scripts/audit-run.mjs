@@ -214,7 +214,7 @@ export function startAudit(plan, approval, expectedCommit, request, authorizatio
   return { local, ticket, event, finish, canFinish, progress, tracker };
 }
 
-function trackAttempts(budget, start, plan, validate, limits = plan ? deadlines(plan) : {}) {
+export function trackAttempts(budget, start, plan, validate, limits = plan ? deadlines(plan) : {}) {
   let root;
   let pausedFiles;
   function inventory() {
@@ -423,7 +423,7 @@ export function rehearseAudit() {
   });
 }
 
-function listen(session, started, finalize) {
+export function listen(session, started, finalize) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
   const emit = value => console.log(JSON.stringify(started.rehearsal ? { rehearsal: true, ...value } : value));
   let closed = false;
@@ -483,6 +483,7 @@ export function monitorFollowUp(plan, approval, directory, inspect) {
   requireApproval(plan, approval);
   const initial = inspect();
   const ledger = initial.resources;
+  if (ledger?.authorization?.delegation) fail("Use issue-followup for delegated approval.");
   if (!ledger?.canStart || initial.reasons.join() !== "supplement_required")
     fail(ledger?.action ?? "Review inspect-static blockers and budget.");
   const limits = deadlines(plan, ledger.expires, ledger.authorization);

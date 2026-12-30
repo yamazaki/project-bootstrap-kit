@@ -1,4 +1,5 @@
-import { resolveSurface, skillRoots } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { canonical, resolveSurface, skillRoots } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -1126,7 +1127,8 @@ try {
       assert.equal(stopped.stopReason, reason);
     }
   });
-  for (const moved of [false, true]) await test(moved ? "static relocation, two rounds, second move and tampering" :
+  for (const moved of [false, true, "delegated"]) await test(moved === "delegated" ?
+    "external follow-up: separate clones, observer, descendants, isolated regression, receipt and gate" : moved ? "static relocation, two rounds, second move and tampering" :
     "596 files, shallow original, 1616 seconds and 28 calls: separate budget covers 46 changes in a second checkout", async f => {
     const policy = "docs/SECURITY_ASSURANCE.json";
     put(f.target, policy, { ...f.make().policy, codeAuditMaxSeconds: 1800 });
@@ -1171,6 +1173,8 @@ try {
     save("base", base);
     for (let i = 0; i < 32; i++) put(candidate, "src/file" + i, "v2");
     for (let i = 0; i < 13; i++) put(candidate, "test/" + i, "new");
+    if (moved === "delegated") put(candidate, "test/0",
+      'require("node:assert/strict").equal(require("node:fs").readFileSync(process.argv[2],"utf8"),"v2"); console.log("passed");');
     put(candidate, policy, { ...old.policy, auditResources: { fullSeconds: 7200, fullCalls: 128, followUpSeconds: 900, followUpCalls: 16, ...(moved ? { maxWaitSeconds: 120 } : {}) } });
     const commit = () => { fixtureGit(candidate, "add", "."); fixtureGit(candidate, "commit", "-qm", "candidate"); };
     commit();
@@ -1265,6 +1269,205 @@ try {
     authorize(first);
     assert.equal(preview(plan, "base", "approval").resources.canStart, true);
     const ref = (name, data) => ({ path: name, sha256: digest(readFile(save(name, data))) });
+    if (moved === "delegated") {
+      const keys = generateKeyPairSync("ed25519");
+      const signBody = body => ({ ...body,
+        signature: sign(null, Buffer.from(JSON.stringify(canonical(body))), keys.privateKey).toString("base64") });
+      const remote = fs.mkdtempSync(path.join(f.outputRoot, "controller-"));
+      const target = path.join(f.outputRoot, "auditor-checkout");
+      fixtureGit(candidate, "clone", "-q", "--no-local", candidate, target);
+      const context = put(remote, "context", { findings: first.findingIds });
+      const suite = path.join(target, "test/0");
+      const delegation = { coordinator: "auditor", developer: "developer", receiver: "receiver", service: "fixture",
+        observerKey: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+        contextDigest: digest(readFile(context)), suiteDigest: digest(readFile(suite)) };
+      authorize(first, { delegation });
+      const argv = (cmd, opts) => [gateCli, cmd, ...Object.entries(opts).flatMap(([key,val]) => ["--" + key, val])];
+      const cli = (cmd, opts, reject = false) => {
+        const call = spawnSync(process.execPath, argv(cmd,opts), { encoding: "utf8", timeout: 15000 });
+        assert.equal(call.status, reject ? 1 : 0, cmd + " " + call.stderr);
+        if (reject && cmd === "start-followup") return;
+        return JSON.parse(reject ? call.stderr : call.stdout);
+      };
+      const receiver = { plan: path.join(P,"plan"), "approve-plan": plan.integrity, "static-base": "base", budget: "approval" };
+      const issue = { ...receiver, directory: "external-1" };
+      cli("start-followup", issue, true);
+      const refs = Object.fromEntries(["recognition","independence","parentMeasurement","originalPreservation",
+        "allDispatches","failClosed","singleLedger","isolatedRegression","noReceiverAccess"].map(k => [k,digest(k)]));
+      const qualificationBody = { kind: "external-followup-qualification-v1", eligible: true, ...refs,
+        environmentDigest: digest("fixture environment"), scopeDigest: digest(delegation), planDigest: plan.integrity,
+        previous: resources.previous, deltaDigest: delta.deltaDigest, verifiedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3600000).toISOString() };
+      const qualification = signBody(qualificationBody);
+      assert.equal(cli("issue-followup",issue,true).reason, "qualification_unverified");
+      for (const change of [{ eligible:false }, { expiresAt: plan.createdAt }, { allDispatches:null },
+        { planDigest:digest("wrong") }, { scopeDigest:digest("other") }]) {
+        authorize(first, { delegation, qualification: signBody({ ...qualificationBody,...change }) });
+        assert.equal(preview(plan,"base","approval").resources.canStart,false);
+        assert.equal(cli("issue-followup",issue,true).reason,"qualification_unverified");
+      }
+      const capped = path.join(f.outputRoot,"capped");
+      fixtureGit(candidate,"clone","-q","--no-local",candidate,capped);
+      put(capped,policy,{ ...plan.policy, auditResources: { ...plan.policy.auditResources, maxTokens: 10000 } });
+      fixtureGit(capped,"commit","-qam","token cap");
+      const limited = make(capped), before = preview(limited);
+      authorize(before);
+      assert.equal(preview(limited,"base","approval").resources.canStart,true);
+      authorize(before, { delegation, qualification: signBody({ ...qualificationBody, planDigest:limited.integrity,
+        deltaDigest:before.delta.deltaDigest, verifiedAt:new Date().toISOString() }) });
+      const stopped = preview(limited,"base","approval").resources;
+      assert.equal(stopped.canStart,false);
+      assert.equal(stopped.action,"external_max_tokens_unsupported");
+      assert.equal(cli("issue-followup",{ ...issue,plan:save("limited",limited),"approve-plan":limited.integrity },
+        true).reason,"external_max_tokens_unsupported");
+      authorize(first, { delegation, qualification, estimate: { ...limits, annotation: "not for export" } });
+      cli("issue-followup", issue, true);
+      assert(!fs.existsSync(path.join(P,"follow-up-" + resources.previous + ".json")));
+      authorize(first, { delegation, qualification });
+      assert(preview(plan,"base","approval").resources.canStart);
+      const q = cli("issue-followup", issue);
+      cli("issue-followup", issue, true);
+      for (const secret of [archive, P, originalTarget, candidate, plan.policy.owner, "owner consent"])
+        assert(!JSON.stringify(q).includes(secret));
+      const local = { request: put(remote,"request",q), "request-digest": q.integrity, "output-root": remote, target, context };
+      const grant = { kind: "external-followup-permit-v1", requestDigest: q.integrity, rootDigest: digest(remote),
+        costConfirmation: { role: "executor", checkedBy: "observer", ref: "controlled", planDigest: q.integrity,
+          surface: delegation.service, checkedAt: new Date().toISOString(), expiresAt: new Date(q.expires).toISOString(),
+          limitYen: 0, contractCovered: true, meteredBlocked: true, autoPurchaseBlocked: true } };
+      for (const k of ["recognition","independence","parentMeasurement","originalPreservation","allDispatches",
+        "failClosed","singleLedger","isolatedRegression","noReceiverAccess"]) grant[k] = digest(k);
+      const start = { ...local, permit: put(remote, "permit", signBody(grant)) };
+      const badQ = seal({ ...q, budget: stopped.budget });
+      assert.equal(cli("start-external-followup", { ...start, request:put(remote,"bad-request",badQ),
+        "request-digest":badQ.integrity },true).reason,"external_max_tokens_unsupported");
+      assert(!fs.existsSync(path.join(remote,"used-" + q.runId + ".json")));
+      for (const change of [{ failClosed: null }, { rootDigest: digest(P) }, { allDispatches: false },
+        { costConfirmation: { ...grant.costConfirmation, autoPurchaseBlocked: false } }])
+        cli("start-external-followup", { ...start, permit: put(remote,"bad",signBody({ ...grant,...change })) }, true);
+      cli("start-external-followup", { ...start, target: originalTarget }, true);
+      cli("start-external-followup", { ...start, "request-digest": digest("wrong") }, true);
+      cli("start-external-followup", { ...start, context: put(remote,"other","wrong") }, true);
+      const child = spawn(process.execPath, argv("start-external-followup",start));
+      const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      const next = async () => JSON.parse((await lines.next()).value);
+      const send = async event => { child.stdin.write(JSON.stringify(event) + "\n"); return next(); };
+      const dir = path.join(remote,q.runId), dispatches = [];
+      const dispatch = async (id, parentId, role, agentId, retry = false, outcome = "success") => {
+        const event = { ...launch(id), parentId, role, retry };
+        assert((await send(event)).accepted);
+        dispatches.push({ id, parentId, role, retry, agentId, outcome, costYen: 0 });
+        return async () => assert((await send({ ...end(id), agentId, outcome })).accepted);
+      };
+      let done;
+      const deltaDigest = q.delta.deltaDigest;
+      try {
+        assert.equal((await next()).status, "started");
+        cli("start-external-followup", start, true);
+        const parent = await dispatch("root",null,"coordinator","auditor");
+        const review = await dispatch("review","root","review","independent");
+        await (await dispatch("refusal","review","test",null,false,"refused"))();
+        const tested = await dispatch("test","review","test","runner",true);
+        const input = path.join(target,"src/file1");
+        const regression = spawnSync(process.execPath, ["--permission","--allow-fs-read=" + suite,"--allow-fs-read=" + input,suite,input],
+          { cwd: remote, env: {}, encoding: "utf8" });
+        assert.equal(regression.status, 0, regression.stderr);
+        await tested();
+        const shared = { deltaDigest, passed: true, affected: [...delta.files.map(x => x.path),"src/api.js"] };
+        const people = { developer: "developer", receiver: "receiver", reviewer: "independent" };
+        const basis = put(dir,"independence.json",{ ...people, deltaDigest, basis: "separate sessions" });
+        put(dir,"review.json",{ ...shared,...people, results: "checked fixes", impact: "checked callers", independent: true,
+          gaps: [], completedAt: new Date().toISOString(), independence: { path: q.directory + "/independence.json",
+            sha256: digest(readFile(basis)) }, newFindings: [], resolutions: q.findingIds.map(id =>
+            ({ id, path: "src/file1", resolved: true, results: "verified" })) });
+        put(dir,"tests.json",{ ...shared, suiteDigest: delegation.suiteDigest, isolated: true,
+          results: "exit 0", logDigest: digest(regression.stdout) });
+        await review();
+        await parent();
+        done = await send({ event: "finish" });
+        assert.equal(done.status, "complete", JSON.stringify(done));
+      } finally { child.stdin.end(); }
+      const observation = { kind: "external-followup-observation-v1", requestDigest: q.integrity, runDigest: done.runDigest,
+        complete: true, singleUse: true, dispatches, isolated: true, suiteDigest: delegation.suiteDigest, logDigest: digest("passed\n") };
+      for (const change of [{ dispatches: dispatches.slice(0,3) }, { dispatches: [...dispatches,dispatches[0]] },
+        { complete: false }, { isolated: false }, { singleUse: false }, { runDigest: digest("other") }])
+        cli("check-followup", { ...local, observation: put(remote,"bad",signBody({ ...observation,...change })) }, true);
+      const returned = cli("check-followup", { ...local, observation: put(remote,"observation",signBody(observation)) });
+      const intake = { ...receiver, "run-digest": done.runDigest, "request-digest": q.integrity, bundle: "bundle" };
+      save("bundle",{ ...returned, observation: { ...returned.observation, signature: "wrong" } });
+      cli("import-followup",intake,true);
+      // An observation is necessary but cannot override the local contract.
+      const { attempts, files } = returned.run;
+      for (const bad of [
+        { attempts: attempts.map((a,i) => i === 1 ? { ...a,agentId: "developer" } : a) },
+        { attempts: attempts.map((a,i) => i === 3 ? { ...a,parentId: "missing" } : a) },
+        { attempts: attempts.map((a,i) => i === 3 ? { ...a,costYen: 1 } : a) },
+        { attempts: attempts.map((a,i) => i === 3 ? { ...a,costYen: null } : a) },
+        { files: { ...files, "../outside": "other" } },
+        { files: { ...files, "tests.json": JSON.stringify({ ...JSON.parse(files["tests.json"]), isolated: false }) } },
+        { elapsedMs: 601000 }, { status: "incomplete" },
+      ]) {
+        const run = seal({ ...returned.run, ...bad });
+        const observed = signBody({ ...observation, runDigest: run.integrity, dispatches: run.attempts.map(
+          ({ id,parentId,role,retry,outcome,agentId,costYen }) => ({ id,parentId,role,retry,outcome,agentId,costYen })) });
+        save("bundle", { run, observation: observed });
+        cli("import-followup", { ...intake, "run-digest": run.integrity },true);
+        assert(!fs.existsSync(path.join(P,q.directory)));
+      }
+      save("bundle", returned);
+      cli("import-followup",{ ...intake,"run-digest": digest("other") },true);
+      fs.writeFileSync(report(), "changed before import");
+      cli("import-followup",intake,true);
+      fs.writeFileSync(report(),originalReport);
+      const lookup = { "output-root":P, plan:"plan", previous:q.previous, "request-digest":q.integrity,
+        "run-digest":done.runDigest };
+      assert.equal(cli("lookup-followup",lookup,true).reason,"receipt_unknown");
+      const received = cli("import-followup",intake);
+      const recovered = cli("lookup-followup",lookup);
+      assert.deepEqual(recovered, { status:"receipt_verified",requestDigest:q.integrity,runDigest:done.runDigest,
+        receiptDigest:received.run.runDigest,runId:q.runId,historicalOnly:true,retryAllowed:false });
+      assert.deepEqual(cli("lookup-followup",{ ...lookup,"receipt-digest":received.run.runDigest }),recovered);
+      for (const field of ["request-digest","run-digest","receipt-digest"])
+        assert.equal(cli("lookup-followup",{ ...lookup,[field]:digest("other") },true).reason,"receipt_mismatch");
+      const marker = path.join(P,received.run.path);
+      fs.renameSync(marker,marker+".hold");
+      assert.equal(cli("lookup-followup",lookup,true).reason,"receipt_unknown");
+      fs.renameSync(marker+".hold",marker);
+      cli("import-followup",intake,true);
+      assert.deepEqual(received.inspection.reasons, ["owner_decision"]);
+      assert.equal(received.inspection.resources.cumulative.agentInvocations,32);
+      await installProvider(plan,"osv",plan.integrity,f.fetch);
+      const db = fs.mkdtempSync(path.join(P,"osv-"));
+      put(db,"osv.json",rawOsv(candidate));
+      put(db,"osv-context.json",{ planDigest: plan.integrity, network: plan.network, databaseAt: new Date().toISOString(),
+        exitCode: 0, inputs: plan.inputs, toolVersion: f.osv.version, toolDigest: f.osv.assets[0].sha256 });
+      const runs = { staticBase: "base", supplement: received.decision, osv: importOsv(plan,db,plan.integrity) };
+      assert.equal(evaluate(plan,runs).state,"BLOCKED");
+      const statement = { digest: received.inspection.approvalDigest, owner: plan.policy.owner, accept: true, reason: "reviewed",
+        decidedAt: new Date().toISOString(), expiresAt: new Date(Date.now()+3600000).toISOString() };
+      save("adopt",{ ...json(path.join(P,received.decision)), approval: { ...statement, confirmation: ref("owner",statement) } });
+      runs.supplement = "adopt";
+      assert.equal(evaluate(plan,{ ...runs,osv: undefined }).state,"BLOCKED");
+      assert.equal(evaluate(plan,runs).state,"READY");
+      save("extended",{ ...base, history: [{ ...received.run, plan: "plan", decision: "adopt" }], historyHead: received.run.runDigest });
+      assert.equal(preview(plan,"extended").resources.cumulative.agentInvocations,32);
+      save(q.directory + "/external.json", { ...returned, observation: signBody({ ...observation,dispatches: [] }) });
+      assert.equal(evaluate(plan,runs).state,"BLOCKED");
+      assert(!preview(plan,"extended").resources);
+      assert.equal(cli("lookup-followup",lookup,true).reason,"receipt_mismatch");
+      save(q.directory + "/external.json",returned);
+      const extended = json(path.join(P,"extended"));
+      save("base", extended);
+      fs.renameSync(archive, archive + "-after-import");
+      archive += "-after-import";
+      const nextMove = relocate(received.run.runDigest);
+      assert.deepEqual(cli("lookup-followup",lookup),recovered);
+      assert.equal(nextMove.cumulative.agentInvocations,32);
+      assert.equal(nextMove.expiresAt,first.resources.expiresAt);
+      save("base",{ ...extended,relocation: nextMove.relocation });
+      assert.deepEqual(preview().reasons,["supplement_required"]);
+      assert.equal(evaluate(plan,runs).state,"BLOCKED");
+      return;
+    }
     const execute = async (n, view, newFindings) => {
       const directory = "round-" + n;
       const child = spawn(process.execPath, [gateCli, "start-followup", "--plan", path.join(P, "plan"), "--approve-plan", plan.integrity,
@@ -2315,7 +2518,7 @@ exit ${exitCode}
       const roots = surface === "both" ? [".agents", ".claude"] : [surface === "claude" ? ".claude" : ".agents"];
       for (const root of roots) {
         assert(fs.existsSync(path.join(target, root, "skills/cloudflare-audit-adapter/provider-lock.json")));
-        for (const file of ["SKILL.md", "references/execution-environments.md", "references/commands.md"]) {
+        for (const file of ["SKILL.md", "references/execution-environments.md", "references/commands.md", "scripts/external-followup.mjs"]) {
           assert.deepEqual(fs.readFileSync(path.join(target, root, "skills/security-gate", file)), fs.readFileSync(path.join(kit, "boilerplate/skills/security-gate", file)));
         }
       }

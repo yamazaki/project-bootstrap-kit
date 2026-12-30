@@ -14,6 +14,12 @@ export function validateResources(r, fail) {
     fail("Invalid auditResources setting.");
 }
 
+// A live parent is mandatory for external review. Token reservations are
+// currently serial, so fail before either side consumes a one-use slot.
+export function externalBudgetIssue(settings) {
+  return settings?.maxTokens != null ? "external_max_tokens_unsupported" : null;
+}
+
 export function controls(policy, seconds) {
   const r = policy.auditResources ?? {};
   return { maxElapsedSeconds: Math.min(r.maxElapsedSeconds ?? 604800, seconds + (r.maxWaitSeconds ?? 0)),
@@ -31,6 +37,7 @@ export function deadlines(plan, baseline, authorization) {
 }
 
 const remedies = {
+  qualification: "renew_follow_up_qualification",
   plan: "renew_plan_and_reapprove", receiver: "renew_receiver_request_and_replan",
   baseline: "obtain_full_audit", approval: "renew_follow_up_approval",
   active: "review_active_budget", elapsed: "review_elapsed_budget",

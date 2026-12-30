@@ -1,3 +1,4 @@
+import { delegationIssue, verifyExternalRound } from "./external-followup.mjs";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -125,7 +126,7 @@ export function loadPolicy(target) {
   if (conflicts.length) fail(`Owner review required: circular evidence prerequisites at rows ${conflicts.join(", ")}.`);
   return policy;
 }
-function gitHead(target) {
+export function gitHead(target) {
   // A copied source tree must not inherit an unrelated enclosing repository's HEAD.
   if (!fs.existsSync(path.join(target, ".git"))) return null;
   const run = spawnSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], {
@@ -1301,7 +1302,7 @@ function verifiedSupplement(plan, review, item, proof, received, file) {
 
 // No filesystem access to historical absolute paths in the relocation route.
 // The operator supplies the current root and an independently reconciled tip.
-function privateArchive(plan, root) {
+export function privateArchive(plan, root) {
   if (!path.isAbsolute(root) || path.resolve(root) !== root || fs.realpathSync(root) !== root ||
       !fs.lstatSync(root).isDirectory() || inside(plan.target, root) || inside(root, plan.target) ||
       (process.platform !== "win32" && (fs.statSync(root).mode & 0o077))) fail("unsafe_archive");
@@ -1711,7 +1712,9 @@ function followUpLedger(plan, base, file, result, old, callLimit, expires, expec
       fail("changed_round_evidence");
     const { authorization: auth, budget, attempts, startedAt, completedAt } = record;
     const start = Date.parse(startedAt), end = Date.parse(completedAt);
-    if (!sha256(record.deltaDigest) || record.kind !== "static-follow-up-v1" || ref.runDigest !== record.integrity ||
+    // Older gates must not accept an external receipt without replaying its observer evidence.
+    const kind = reserved.request ? "static-external-follow-up-v1" : "static-follow-up-v1";
+    if (!sha256(record.deltaDigest) || record.kind !== kind || ref.runDigest !== record.integrity ||
         record.status !== "complete" || record.stopReason !== null || record.original !== result.integrity ||
         !(ledger.after <= start && start <= end && end <= now.getTime() && end <= Date.parse(auth.expiresAt)) ||
         !Number.isFinite(record.elapsedMs) || record.elapsedMs < 0 || Math.abs(end - start - record.elapsedMs) > 1000 ||
@@ -1727,6 +1730,7 @@ function followUpLedger(plan, base, file, result, old, callLimit, expires, expec
         historical.auditRole !== "receive-static" || !historical.auditBudget.full ||
         digest(historical.auditBudget) !== digest(auditBudget(historical.policy, historical.scopes,
           historical.auditBudget.fileCount, historical.auditBudget.estimate))) fail("invalid_history_plan");
+    verifyExternalRound(reserved, ticket, record, historical, file, now);
     const prior = relocation?.records.findLast(r => r.rounds <= ledger.rounds);
     if (record.relocation !== prior?.integrity || ticket.relocation !== record.relocation) fail("wrong_round_archive");
     if (relocation && !latest) {
@@ -1799,9 +1803,12 @@ function followUpLedger(plan, base, file, result, old, callLimit, expires, expec
       const auth = json(file(requested));
       ledger.authorization = auth;
       ledger.budget = approvedBudget(auth, ledger, plan.policy, now.getTime());
-      ledger.timeWindow = timeWindow(ledger.budget, deadlines(plan, expires, auth), now.getTime());
-      ledger.canStart = ledger.timeWindow.fits;
-      ledger.action = ledger.timeWindow.action ?? "confirm_scope_and_start";
+      const limits = deadlines(plan, expires, auth);
+      if (auth.delegation && auth.qualification) limits.qualification = Date.parse(auth.qualification.expiresAt);
+      ledger.timeWindow = timeWindow(ledger.budget, limits, now.getTime());
+      const issue = delegationIssue(plan, auth, now.getTime());
+      ledger.canStart = !issue && ledger.timeWindow.fits;
+      ledger.action = issue ?? ledger.timeWindow.action ?? "confirm_scope_and_start";
     } catch { ledger.action = "check_approval_binding_limits_and_expiry"; }
   }
   if (reservation()) Object.assign(ledger, { canStart: false, action: "retain_prior_run_and_extend_history" });
