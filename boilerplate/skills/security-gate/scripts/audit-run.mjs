@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { deadlines, resourceClock, timeWindow, verifiedWait } from "./resource-control.mjs";
+import { spendingCheck, deadlines, resourceClock, timeWindow, verifiedWait } from "./resource-control.mjs";
 import { WorkflowError, checkSeal, digest, fail, installed, installGroups, localChanges, preflight, readFile, relative, requireApproval, safePath, seal, writeExclusive } from "./security-lib.mjs";
 
 export const contentNames = ["architecture.md", "coverage-ledger.json", "findings.json", "REPORT.md", "FINDINGS-DETAIL.md", "NEEDS-VALIDATION.md"];
@@ -39,8 +39,45 @@ function compatible(a, b) {
     Array.isArray(a.scopes) && digest([...a.scopes].sort()) === digest([...b.scopes].sort());
 }
 
+function executionChecks(plan, auth) {
+  const rows = [];
+  const add = (check, status, ref, permission, owner = "executor") =>
+    rows.push({ check, status, ref: label(ref) ? ref : null, permission, owner, action: "verify_" + check });
+  const runtime = Number(process.versions.node.split(".")[0]) >= 22 && typeof process.hrtime.bigint === "function";
+  add("node_runtime", runtime ? "passed" : "failed", process.version, "use_node_22_or_newer");
+  let writable = false;
+  try {
+    const root = plan.outputRoot;
+    const stat = fs.lstatSync(root);
+    fs.accessSync(root, fs.constants.W_OK | fs.constants.X_OK);
+    writable = stat.isDirectory() && fs.realpathSync(root) === root &&
+      (process.platform === "win32" || (stat.mode & 0o777) === 0o700);
+  } catch { /* inaccessible */ }
+  add("private_output", writable ? "passed" : "unverified", plan.integrity, "private_directory_access");
+  const binding = plan.surfaceBinding;
+  if (binding.method === "placement-only") {
+    add("actual_product_and_replan", "unverified", null, "identify_executor");
+    return rows;
+  }
+  const q = auth?.qualification;
+  const bound = auth?.mode === "static" && auth.planDigest === plan.integrity && auth.requestDigest === plan.requestDigest &&
+    q?.surface === plan.surface && q.method === binding.method && label(q.permissionRef) &&
+    label(q.executorId) && q.executorId === auth.coordinatorId;
+  for (const key of binding.checks) {
+    const result = q?.[key];
+    const expected = { recognition: auth?.recognitionRef, independence: auth?.independenceRef };
+    const verified = bound && label(result?.ref) && (!(key in expected) || result.ref === expected[key]);
+    add(key, verified && ["passed", "failed"].includes(result.status) ? result.status : "unverified",
+      verified ? result.ref : null, "authorized_synthetic_check");
+  }
+  const cost = auth?.costConfirmation;
+  add("spending_controls", spendingCheck(plan, cost, Date.now()), cost?.ref, "review_billing_controls",
+    plan.policy.allowOwnerCostConfirmation === true && cost?.role !== "executor" ? "owner" : "executor");
+  return rows;
+}
+
 // Advisory only. Never infer consent or dispatch work from a readiness result.
-export function readiness(plan, request, external = false) {
+export function readiness(plan, request, external = false, authorization) {
   const delegated = external || plan?.auditRole === "execute-static";
   if (!plan && external) return { advisoryOnly: true, externalReady: false,
     issues: [request ? { owner: "executor", action: "plan_from_receiver_request" }
@@ -89,7 +126,9 @@ export function readiness(plan, request, external = false) {
       }
     }
   } else if (request) need("executor", "plan_from_receiver_request");
-  return { advisoryOnly: true, timeWindow: timing, budget: plan.auditBudget, approvalRequired: true,
+  const checks = plan.auditRole === "execute-static" ? executionChecks(plan, authorization) : [];
+  issues.push(...checks.filter(row => row.status !== "passed"));
+  return { advisoryOnly: true, checks, surface: plan.surface, timeWindow: timing, budget: plan.auditBudget, approvalRequired: true,
     role: plan.auditRole ?? "combined", issues, comparison,
     externalReady: delegated && issues.length === 0,
     next: issues.length ? "resolve_issues" : receiving ? "review_and_share_preflight" : "verify_authorization_before_start" };
@@ -118,6 +157,8 @@ export function startAudit(plan, approval, expectedCommit, request, authorizatio
   if (delegated && (!plan.requestExpiresAt || request.planExpiresAt !== plan.requestExpiresAt)) fail("renew_receiver_request_and_replan");
   const timing = timeWindow(plan.auditBudget, deadlines(plan), Date.now());
   if (!timing.fits) fail(timing.action);
+  if (delegated && executionChecks(plan, authorization).some(row => row.status !== "passed"))
+    fail("unverified_or_failed_execution_checks: repeat readiness with authorization");
   const start = process.hrtime.bigint();
   const ticket = seal({ kind: "audit-ticket-v1", runId: crypto.randomUUID(), expectedCommit,
     sourceFingerprint: local.sourceFingerprint, planDigest: local.planDigest, preflightDigest: local.integrity,
@@ -133,6 +174,8 @@ export function startAudit(plan, approval, expectedCommit, request, authorizatio
   let closed = false;
   function event(row) {
     if (closed) fail("run_closed");
+    if (delegated && row?.event === "send" && spendingCheck(plan, authorization.costConfirmation, Date.now()) !== "passed")
+      fail("renew_spending_confirmation");
     return tracker.event(row);
   }
   function finish(root, stopReason = null) {

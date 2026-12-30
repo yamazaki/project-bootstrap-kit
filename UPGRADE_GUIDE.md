@@ -4,6 +4,12 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.35.0 外部静的監査の実施環境
+
+通常の state scan・plan で採用面の security-gate の SKILL.md、references/commands.md、scripts/{security-lib,security-gate,audit-run,resource-control}.mjs と docs/SECURITY_ASSURANCE.md を確認し、apply 後に再 scan。state がなければ固有編集を保って手動統合する。既存の .agents/skills 配置を利用できる。初期化 CLI の選択肢は変わらない。
+
+旧原本を保存し、外部実施側では製品名で再計画する。both は配置専用。全製品で references/commands.md の Executor qualification に従い、実施側の authorization に qualification と costConfirmation を追加する。所有者による費用確認を使う場合のみ双方の方針で allowOwnerCostConfirmation を true にして依頼票から再作成する。復旧は旧配布物・state・baseline と変更した方針を一緒に戻し、新記録を旧ツールで流用しない。
+
 ## v0.34.0 事前依頼型の監査証跡移設
 
 development の通常の state scan・plan で採用面ごとの security-gate/SKILL.md、scripts/{security-lib,security-gate,audit-run}.mjs、references/commands.md と共通の docs/SECURITY_ASSURANCE.md を一緒に確認し、apply・再 scan。state がなければ固有編集を保って手動統合する。profile と設定変更は不要。復旧時は配布ファイル・state・baseline を一緒に戻し、監査資料と移設履歴は維持する。旧ツールでは移設後の補完を続けない。

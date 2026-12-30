@@ -70,9 +70,34 @@ export function writeExclusive(root, rel, value, mode = 0o600) {
   try { fs.writeFileSync(fd, typeof value === "string" || Buffer.isBuffer(value) ? value : `${JSON.stringify(value, null, 2)}\n`); } finally { fs.closeSync(fd); }
   return file;
 }
+const placements = { agents: [".agents/skills"], claude: [".claude/skills"], dual: [".agents/skills", ".claude/skills"] };
+const requiredChecks = ["recognition", "independence", "parentMeasurement", "originalPreservation"];
+// Trusted kit data only. No discovery, target overrides or dynamically loaded probes.
+const registry = [
+  { id: "codex", placement: "agents", method: "synthetic-v1", checks: requiredChecks },
+  { id: "claude", placement: "claude", method: "synthetic-v1", checks: requiredChecks },
+  { id: "rovo", placement: "agents", method: "synthetic-v1", checks: requiredChecks },
+  { id: "antigravity", placement: "agents", method: "synthetic-v1", checks: requiredChecks },
+  { id: "both", placement: "dual", method: "placement-only", checks: [] },
+];
+
+export function resolveSurface(surface, definitions = registry) {
+  const seen = new Set();
+  for (const row of definitions) {
+    const dual = row?.id === "both";
+    if (typeof row?.id !== "string" || !/^[a-z][a-z0-9-]*$/u.test(row.id) || seen.has(row.id) ||
+        Object.keys(row).some(k => !["id", "placement", "method", "checks"].includes(k)) ||
+        !(dual ? row.placement === "dual" : ["agents", "claude"].includes(row.placement)) ||
+        row.method !== (dual ? "placement-only" : "synthetic-v1") ||
+        !Array.isArray(row.checks) || digest(row.checks) !== digest(dual ? [] : requiredChecks)) fail("Invalid surface registry.");
+    seen.add(row.id);
+  }
+  const row = definitions.find(r => r.id === surface);
+  if (!row) fail("unregistered_surface: executor must select a registered product or request kit review and replan");
+  return { ...row, checks: [...row.checks], roots: [...placements[row.placement]], registryDigest: digest({ definitions, placements }) };
+}
 export function skillRoots(target, surface) {
-  if (!["codex", "claude", "both", "rovo"].includes(surface)) fail("Specify --ai-surface codex|claude|both|rovo.");
-  return (surface === "both" ? [".agents/skills", ".claude/skills"] : [surface === "claude" ? ".claude/skills" : ".agents/skills"]).map((dir) => path.join(target, dir));
+  return resolveSurface(surface).roots.map(dir => safePath(target, dir, { missing: true }));
 }
 export function loadPolicy(target) {
   const policy = json(safePath(target, "docs/SECURITY_ASSURANCE.json"));
@@ -256,7 +281,7 @@ export function createPlan({ target, surface, trigger, scopes = ["."], outputRoo
   for (const input of dependencies) if (!source.entries.some((entry) => entry.path === relative(input))) fail("Dependency input must be inside the reviewed snapshot.");
   const plan = {
     schemaVersion: 1, kind: "security-plan", id: crypto.randomUUID(), createdAt: now.toISOString(),
-    target, surface, trigger, scopes, outputRoot, network, policy, policyDigest: digest(policy), sourceFingerprint: source.fingerprint,
+    target, surface, surfaceBinding: resolveSurface(surface), trigger, scopes, outputRoot, network, policy, policyDigest: digest(policy), sourceFingerprint: source.fingerprint,
     sourceIdentity: sourceIdentity(target, source),
     auditRunVersion: 1, deadlineVersion: 1,
     ...(request?.planExpiresAt ? { requestExpiresAt: request.planExpiresAt } : {}),
@@ -302,6 +327,8 @@ function validateSource(plan, approval, now, verifyDatabase) {
   checkSeal(plan);
   if (plan.schemaVersion !== 1 || plan.kind !== "security-plan" || !Object.keys(ROLES).every((key) => plan.required.includes(key)) || plan.required.length !== 2 || plan.optional.length) fail("Unsupported plan.");
   if (approval !== undefined && approval !== plan.integrity) fail("Pass the exact reviewed plan digest with --approve-plan after authorization.");
+  if ((plan.surfaceBinding || plan.auditRole === "execute-static") &&
+      digest(plan.surfaceBinding ?? null) !== digest(resolveSurface(plan.surface))) fail("Stale surface registry. Replan.");
   const age = now.getTime() - Date.parse(plan.createdAt);
   if (!Number.isFinite(age) || age < -60000 || (approval !== undefined && age > 24 * 3600000)) fail("Expired plan; regenerate and review.");
   const source = snapshot(plan.target, plan.scopes);

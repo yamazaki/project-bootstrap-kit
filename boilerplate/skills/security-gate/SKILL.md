@@ -23,6 +23,8 @@ For an existing full static audit, determine whether it can satisfy the code req
 
 Treat “コード監査お願いします” as a request for a code audit. Resolve the purpose, who receives the result and permission separately. The CLI does not interpret natural language.
 
+For external static execution follow [Executor qualification](references/commands.md#executor-qualification). Separate read-only checks from authorized synthetic rehearsal. Stop on failed or unverified evidence. Ask the owner only for missing spending controls when policy permits. Reuse valid confirmation for the same plan and limit. Never infer actual spending from an estimate.
+
 1. For an estimate or preflight only, answer within the requested read-only scope and stop. Do not install, dispatch, send data or import. Preserve explicit standalone and automated workflows within their authorization.
 2. Use only authorized context for this case. Follow the current explicit assignment or a verified current request from the intended receiver. Do not ask again when clear. A different session on the same device or checkout can be the receiver. Never infer a recipient from shared paths, capabilities, an old ticket or another case. Resolve conflicting instructions before acting.
 3. If still unknown, ask once in the user's language: 「結果はこの担当内で完結しますか。それとも別の開発担当が正式に受け取りますか？」 Wait for the answer. Do not ask for flags, choose standalone by default or interpret silence as permission.

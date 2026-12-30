@@ -71,6 +71,36 @@ This writes run-metadata.json once after a complete static run. An optional deta
 
 Readiness is advisory. Review owner/action pairs, then verify authority and provenance separately. The gate includes assessment and actions alongside the original blocking reasons. Unknown runtime validation requires direct review. Use diagnose.reviewReasons to group changed conditions and plan-bound decisions for the owner. No approval transfers automatically.
 
+## Executor qualification
+
+For a Codex receiver and an Antigravity executor, use `--ai-surface antigravity` on the execution **security-gate plan**. Use the trusted kit copy and verify the checkout before running any script. The workspace placement is .agents/skills, shared with codex and rovo. claude uses .claude/skills. both selects two placements for installation only. Select the actual product for external execution.
+
+1. Within read permission, compare the request and local checkout, policy, pinned tools, Node runtime and private output directory (0700). Run the readiness command above without authorization. Exit 2 is expected until qualified. An unknown surface requires registry review. A failed check needs correction and a repeat test. An unverified check needs the permission and owner in issues. Never dispatch work from readiness.
+2. Only with separate permission for synthetic material, have the executor demonstrate loading the pinned skill, distinct reviewer sessions, uninterrupted timing and attempt tracking with rehearse-audit, and preservation of the synthetic originals (compare hashes after transfer). Keep observations and permission records privately. A rehearsal alone cannot establish session separation. If capabilities changed, recreate the execution plan with the observed flags and use its new digest. Do not count these checks as audit work.
+3. Extend the private authorization object below with these two members. Replace every example value with reviewed evidence. executorId matches coordinatorId. recognition and independence references match recognitionRef and independenceRef. Use passed, failed or unverified. A reference is a pointer for human verification, never authentication.
+
+```json
+{
+  "qualification": {
+    "executorId": "<parent-session>", "surface": "antigravity", "method": "synthetic-v1",
+    "permissionRef": "<limited-permission>",
+    "recognition": { "status": "passed", "ref": "<skill-recognition-record>" },
+    "independence": { "status": "passed", "ref": "<session-allocation-record>" },
+    "parentMeasurement": { "status": "passed", "ref": "<timing-record>" },
+    "originalPreservation": { "status": "passed", "ref": "<transfer-record>" }
+  },
+  "costConfirmation": {
+    "role": "executor", "checkedBy": "<reviewer>", "ref": "<billing-controls-record>",
+    "planDigest": "<execution-plan-integrity>", "surface": "antigravity", "limitYen": 0,
+    "checkedAt": "<UTC ISO with milliseconds>", "expiresAt": "<UTC ISO with milliseconds>",
+    "contractCovered": true, "meteredBlocked": true, "autoPurchaseBlocked": true
+  }
+}
+```
+
+4. Use the approved additional cost limit. Confirm contract coverage and prevention of metered charges and automatic purchases. If the executor lacks access, role owner requires explicit allowOwnerCostConfirmation in the matching policy. Reuse only while the same plan, operator environment, controls and limit remain valid. Stop on changes or expiry. Never infer actual cost from the limit.
+5. Repeat `readiness --intent external-static --plan <private>/execute.json --request <request.json> --authorization <private>/authorization.json`. Require externalReady, verify the separate approval and use the same file for start-audit. Keep original records for review. The parent repeats checks before launch and checks spending controls before each send.
+
 ## Starting and checking a code audit
 
 Use a trusted coordinator outside the target. It must verify human approval, separate reviewer sessions and actual skill recognition against private records. Neither a statement in the report nor a digest authenticates those records. A count of working directories is insufficient.

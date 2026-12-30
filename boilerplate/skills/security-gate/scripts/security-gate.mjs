@@ -17,7 +17,7 @@ export async function main(argv) {
   const options = {
     "rehearse-audit": [],
     "audit-stats": ["record"],
-    readiness: ["plan", "request", "intent"],
+    readiness: ["authorization", "plan", "request", "intent"],
     plan: ["intent", "audit-role", "request", "estimate", "target", "ai-surface", "trigger", "output-root", "network", "scope", "input", "capabilities", "database-root", "database-at"],
     preflight: ["plan"],
     install: ["plan", "approve-plan", "provider"],
@@ -75,7 +75,8 @@ export async function main(argv) {
       if (!args.report || !args.review) fail("Supply the original report and a separate local review.");
       value = reviewExternal(plan, path.resolve(args.report), json(path.resolve(args.review)), args["accept-digest"]);
       if (value.material === "held") process.exitCode = 2;
-    } else if (command === "readiness") value = readiness(plan, args.request ? json(path.resolve(args.request)) : undefined, external);
+    } else if (command === "readiness") value = readiness(plan, args.request ? json(path.resolve(args.request)) : undefined, external,
+      args.authorization ? json(path.resolve(args.authorization)) : undefined);
     else if (command === "preflight") value = preflight(plan);
     else if (command === "install") value = await installProvider(plan, args.provider, approval);
     else if (command === "run-osv") value = runOsv(plan, approval, { databaseRoot: args["database-root"], databaseAt: args["database-at"] });
@@ -85,12 +86,13 @@ export async function main(argv) {
       if (external && !args.request) fail("receiver: provide_request");
       if (!args.request || !args.authorization) fail("Missing --request or --authorization. No audit started.");
       const request = json(path.resolve(args.request));
+      const authorization = json(path.resolve(args.authorization));
       if (external || plan.auditRole === "execute-static") {
-        const check = readiness(plan, request, true);
+        const check = readiness(plan, request, true, authorization);
         if (!check.externalReady) fail(check.issues.map(i => i.owner + ": " + i.action).join(", "));
       }
       return monitorAudit(plan, approval, args["expected-commit"], request,
-        json(path.resolve(args.authorization)), args.directory);
+        authorization, args.directory);
     }
     else if (command === "check-cloudflare") value = checkCloudflare(plan, args.report, approval, args["run-digest"]);
     else if (command === "import-cloudflare") value = importCloudflare(plan, args.report, approval, args["run-digest"]);

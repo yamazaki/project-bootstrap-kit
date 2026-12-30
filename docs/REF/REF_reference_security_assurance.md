@@ -34,3 +34,7 @@ public配布前には更新したexact export manifestから生成したcandidat
 - 追加確認なしなら --history-head は正式結果の integrity。既に追加確認済みなら別途保管した最終回の runDigest を使い、history の各回に decision と必要な decisions を指定する。--run-digest は当初の実行側親の別送値。前回の移設記録も全件引き継ぐ。
 - confirm_latest_relocation は台帳と最新記録、invalid_archive_chain は順序・末尾・過去の履歴、invalid_follow_up_history は予約・計測・判断・未計上回を照合する。終了した親の再開や予約の削除はしない。全体を復元できなければ補完を打ち切る。
 - EPIC-29 の事後受領は旧票・初回の保管先を読み、同じコードのまま OSV と今回の判断を更新する。事前依頼の移設は旧保管先へのアクセスを必要とせず、移設後の差分に新たな独立確認と承認を求める。
+
+## 実施担当の確認
+
+security-gate の references/commands.md「Executor qualification」を参照。実施側の readiness で checks の status、owner、permission、action を確認し、failed は是正後に再試験、unverified は権限または証拠の不足を解消する。対象の実行や課金操作は合成確認に含めない。実施側の承認記録は手元に保持し、受領側には従来どおり正式原本と別送値を渡す。

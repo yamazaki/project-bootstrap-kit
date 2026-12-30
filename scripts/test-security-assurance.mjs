@@ -1,3 +1,4 @@
+import { resolveSurface, skillRoots } from "../boilerplate/skills/security-gate/scripts/security-lib.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -85,6 +86,12 @@ async function setupRun(f) {
 }
 function authorization(plan, request) {
   return { planDigest: plan.integrity, requestDigest: request.integrity, mode: "static",
+    qualification: { executorId: "parent", permissionRef: "synthetic-only", method: "synthetic-v1", surface: plan.surface,
+      recognition: { status: "passed", ref: "tool" }, independence: { status: "passed", ref: "sessions" },
+      parentMeasurement: { status: "passed", ref: "clock" }, originalPreservation: { status: "passed", ref: "archive" } },
+    costConfirmation: { role: "executor", checkedBy: "operator", ref: "controls", planDigest: plan.integrity,
+      surface: plan.surface, checkedAt: plan.createdAt, expiresAt: new Date(Date.now() + 60000).toISOString(),
+      limitYen: 0, contractCovered: true, meteredBlocked: true, autoPurchaseBlocked: true },
     coordinatorId: "parent", approvalRef: "owner-record", independenceRef: "sessions", recognitionRef: "tool" };
 }
 const launch = id => ({ event: "send", id, role: "review", retry: false, reserveYen: 0, reserveSeconds: 2 });
@@ -761,6 +768,64 @@ try {
     const legacy = seal({ ...plan, auditRunVersion: undefined });
     assert.throws(() => importCloudflare(legacy, root, legacy.integrity, run.integrity), /legacy_plan/u);
   });
+  await test("surface registry separates products from placement and refuses untrusted definitions", f => {
+    const agents = [path.join(f.target, ".agents/skills")], claude = [path.join(f.target, ".claude/skills")];
+    for (const id of ["codex", "rovo", "antigravity"]) assert.deepEqual(skillRoots(f.target, id), agents);
+    assert.deepEqual(skillRoots(f.target, "claude"), claude);
+    assert.deepEqual(skillRoots(f.target, "both"), [...agents, ...claude]);
+    assert.throws(() => f.make({ surface: "unknown" }), /unregistered_surface/u);
+    const { checks, method, placement } = resolveSurface("codex");
+    const row = { id: "synthetic", checks, method, placement };
+    assert.equal(resolveSurface(row.id, [row]).id, row.id);
+    for (const rows of [[row, row], ...[{ placement: "../outside" }, { checks: [] }, { method: "run" }, { script: "run" }].map(x => [{ ...row, ...x }])])
+      assert.throws(() => resolveSurface(row.id, rows), /registry/u);
+    const plan = f.make();
+    assert.throws(() => preflight(seal({ ...plan, surfaceBinding: { ...plan.surfaceBinding, registryDigest: digest("old") } })), /registry/u);
+    fs.renameSync(path.dirname(agents[0]), path.join(f.outputRoot, "outside"));
+    fs.symlinkSync(path.join(f.outputRoot, "outside"), path.dirname(agents[0]), "dir");
+    assert.throws(() => skillRoots(f.target, "antigravity"), /Symlink/u);
+  });
+  await test("Antigravity requires executor checks and scoped cost evidence at launch", async f => {
+    const initial = await setupRun(f);
+    const makeRequest = () => preflight(f.make({ auditRole: "receive-static", estimate: initial.auditBudget.estimate }));
+    let request = makeRequest();
+    const make = surface => f.make({ surface, request, estimate: null });
+    let plan = make("antigravity");
+    const ready = auth => readiness(plan, request, true, auth);
+    const start = auth => startAudit(plan, plan.integrity, plan.sourceIdentity.commit, request, auth);
+    const auth = authorization(plan, request);
+    assert(!ready().externalReady);
+    assert(ready(auth).externalReady);
+    const dual = make("both");
+    assert(!readiness(dual, request, true, authorization(dual, request)).externalReady);
+    for (const key of plan.surfaceBinding.checks) {
+      for (const status of ["failed", "unverified"]) {
+        const bad = structuredClone(auth);
+        bad.qualification[key].status = status;
+        assert.equal(ready(bad).issues.find(i => i.check === key).status, status);
+        assert.throws(() => start(bad), /execution_checks/u);
+      }
+    }
+    assert(!ready({ ...auth, qualification: { ...auth.qualification, surface: "codex" } }).externalReady);
+    assert(!ready({ ...auth, costConfirmation: { ...auth.costConfirmation, role: "owner" } }).externalReady);
+    const policy = "docs/SECURITY_ASSURANCE.json";
+    put(f.target, policy, { ...plan.policy, allowOwnerCostConfirmation: true });
+    request = makeRequest();
+    plan = make("antigravity");
+    const owner = authorization(plan, request);
+    owner.costConfirmation.role = "owner";
+    assert(ready(owner).externalReady && ready(owner).externalReady);
+    for (const change of [{ expiresAt: plan.createdAt }, { checkedAt: "unknown" }, { surface: "rovo" }, { limitYen: 1 },
+      { ref: "" }, { planDigest: auth.planDigest }, { contractCovered: false }, { meteredBlocked: false }, { autoPurchaseBlocked: false }]) {
+      const bad = { ...owner, costConfirmation: { ...owner.costConfirmation, ...change } };
+      assert(!ready(bad).externalReady);
+      assert.throws(() => start(bad), /execution_checks/u);
+    }
+    const session = start(owner);
+    session.event(launch("missing"));
+    assert.throws(() => session.event({ ...end("missing"), costYen: null }), /invalid_attempt_end/u);
+    assert.equal(session.finish(f.outputRoot, "other").attempts[0].costYen, undefined);
+  });
   await test("CLI shares scope and estimate once and explains missing executor capabilities", async f => {
     const initial = await setupRun(f);
     const cli = (...args) => spawnSync(process.execPath, [gateCli, ...args], { encoding: "utf8" });
@@ -779,7 +844,7 @@ try {
     assert.deepEqual(exec.auditBudget, receiver.auditBudget);
     assert.equal(cli(...base, "--request", file("request"), "--scope", ".").status, 1);
     const info = read("readiness", "--plan", file("exec"), "--request", file("request"));
-    assert.deepEqual(info.issues.map(i => i.action), ["verify_independent_sessions", "verify_skill_recognition"]);
+    assert.deepEqual(info.issues.filter(i => !i.check).map(i => i.action), ["verify_independent_sessions", "verify_skill_recognition"]);
     assert.equal(info.advisoryOnly, true);
     const report = evaluate(receiver, {});
     assert.equal(report.assessment.needsValidation, null);
@@ -805,9 +870,9 @@ try {
     assert(actions(exec).includes("provide_request"));
     assert(actions(exec, other).includes("use_original_request"));
     assert(actions(exec, { ...request, scopes: [] }).includes("provide_valid_receiver_request"));
-    assert(readiness(exec, request, true).externalReady);
+    assert(readiness(exec, request, true, authorization(exec, request)).externalReady);
     const check = cli("readiness", "--intent", "external-static", "--plan", put(f.outputRoot, "exec", exec),
-      "--request", put(f.outputRoot, "req", request));
+      "--request", put(f.outputRoot, "req", request), "--authorization", put(f.outputRoot, "auth", authorization(exec, request)));
     assert.equal(check.status, 0, check.stderr);
     assert(JSON.parse(check.stdout).externalReady);
     assert(!readiness(initial).externalReady);
@@ -905,13 +970,13 @@ try {
     const initial = await setupRun(f);
     const request = preflight(f.make({ estimate: initial.auditBudget.estimate, auditRole: "receive-static", capabilities: {} }));
     const exec = f.make({ request, estimate: null });
-    assert(readiness(exec, request, true).externalReady);
+    assert(readiness(exec, request, true, authorization(exec, request)).externalReady);
     assert(!readiness(initial, request, true).externalReady);
     assert(!readiness(exec, preflight(initial), true).externalReady);
     assert(!readiness(exec, undefined, true).externalReady);
     const unrelated = seal({ ...request, auditBudget: { ...request.auditBudget, estimate: null },
       sourceIdentity: { ...request.sourceIdentity, contents: digest("other") } });
-    const blocked = readiness(exec, unrelated, true);
+    const blocked = readiness(exec, unrelated, true, authorization(exec, request));
     assert(!blocked.externalReady);
     assert.deepEqual(blocked.issues.map(i => i.action), ["provide_estimated_request", "use_original_request",
       "compare_local_snapshots_including_untracked"]);
@@ -1534,13 +1599,13 @@ try {
     const opts = { request, estimate: null, target, outputRoot: fs.mkdtempSync(path.join(f.outputRoot, "run-")) };
     const exec = f.make(opts);
     await installProvider(exec, "cloudflare", exec.integrity, f.fetch);
-    assert.deepEqual(readiness(exec, request).issues, []);
+    assert.deepEqual(readiness(exec, request, true, authorization(exec, request)).issues, []);
     assert.deepEqual(exec.auditBudget, plan.auditBudget);
     assert.throws(() => f.make({ ...opts, estimate }), /conflicting/u);
     const start = (p, r, mode = "static") => startAudit(p, p.integrity, p.sourceIdentity.commit, r, { ...authorization(p, r), mode });
     for (const key of ["independentAgents", "skillRecognized"]) {
       const limited = f.make({ ...opts, capabilities: { ...exec.capabilities, [key]: false } });
-      assert.equal(readiness(limited, request).issues.length, 1);
+      assert.equal(readiness(limited, request, true, authorization(limited, request)).issues.length, 1);
       assert.throws(() => start(limited, request), /missing_capability/u);
     }
     assert.throws(() => start(plan, request), /static_role/u);

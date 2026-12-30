@@ -171,3 +171,18 @@ export function verifiedWait(run, start, budget, fail, owner) {
       Math.max(run.elapsedMs, Date.parse(run.completedAt) - start) > rules.maxElapsedSeconds * 1000) fail("invalid_wait_total");
   return sum;
 }
+
+// A spending constraint is never an observation of actual cost.
+export function spendingCheck(plan, record, now) {
+  const owner = record?.role === "owner";
+  const limit = plan.auditBudget?.estimate?.approvedAdditionalCostYen;
+  const time = value => typeof value === "string" && Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString() === value ? Date.parse(value) : NaN;
+  if (!record || !(owner ? plan.policy.allowOwnerCostConfirmation === true : record.role === "executor") ||
+      !label(record.checkedBy) || !label(record.ref) || record.planDigest !== plan.integrity ||
+      record.surface !== plan.surface || !nonnegative(limit) || record.limitYen !== limit ||
+      !(Date.parse(plan.createdAt) <= time(record.checkedAt) && time(record.checkedAt) <= now && now < time(record.expiresAt)))
+    return "unverified";
+  const conditions = [record.contractCovered, record.meteredBlocked, record.autoPurchaseBlocked];
+  return conditions.includes(false) ? "failed" : conditions.every(v => v === true) ? "passed" : "unverified";
+}
