@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { spendingCheck, deadlines, resourceClock, timeWindow, verifiedWait } from "./resource-control.mjs";
-import { WorkflowError, checkSeal, digest, fail, installed, installGroups, localChanges, preflight, readFile, relative, requireApproval, safePath, seal, writeExclusive } from "./security-lib.mjs";
+import { deploymentInventory, WorkflowError, checkSeal, digest, fail, installed, installGroups, localChanges, preflight, readFile, relative, requireApproval, safePath, seal, writeExclusive } from "./security-lib.mjs";
 
 export const contentNames = ["architecture.md", "coverage-ledger.json", "findings.json", "REPORT.md", "FINDINGS-DETAIL.md", "NEEDS-VALIDATION.md"];
 const label = s => typeof s === "string" && s.trim() === s && s.length > 0 && s.length <= 256;
@@ -91,9 +91,11 @@ export function readiness(plan, request, external = false, authorization) {
   }
   const issues = [];
   const receiving = plan.auditRole === "receive-static";
+  const inventory = receiving && plan.followUpEligibility ? deploymentInventory(plan, plan.sourceEntries) : null;
   const actor = receiving ? "receiver" : "executor";
   const need = (owner, action) => issues.push({ owner, action });
   const timing = plan.auditBudget ? timeWindow(plan.auditBudget, deadlines(plan), Date.now()) : null;
+  if (inventory && !inventory.eligible) need(actor, inventory.action);
   if (timing && !timing.fits) need(actor, timing.action);
   if (plan.auditRole === "execute-static" && !plan.requestExpiresAt) need("receiver", "renew_receiver_request_and_replan");
   if (!local.sourceIdentity?.commit) need(actor, "pin_git_commit");
@@ -128,7 +130,7 @@ export function readiness(plan, request, external = false, authorization) {
   } else if (request) need("executor", "plan_from_receiver_request");
   const checks = plan.auditRole === "execute-static" ? executionChecks(plan, authorization) : [];
   issues.push(...checks.filter(row => row.status !== "passed"));
-  return { advisoryOnly: true, checks, surface: plan.surface, timeWindow: timing, budget: plan.auditBudget, approvalRequired: true,
+  return { advisoryOnly: true, ...(inventory ? { followUpEligibility: inventory } : {}), checks, surface: plan.surface, timeWindow: timing, budget: plan.auditBudget, approvalRequired: true,
     role: plan.auditRole ?? "combined", issues, comparison,
     externalReady: delegated && issues.length === 0,
     next: issues.length ? "resolve_issues" : receiving ? "review_and_share_preflight" : "verify_authorization_before_start" };
@@ -214,6 +216,21 @@ export function startAudit(plan, approval, expectedCommit, request, authorizatio
   return { local, ticket, event, finish, canFinish, progress, tracker };
 }
 
+// Keep the decision in the measured attempt, including the failed dispatch ID.
+function retryAllowed(previous, row, at) {
+  const d = row.retryDecision;
+  return previous && previous.id === d?.failedId && previous.role === row.role &&
+    previous.parentId === row.parentId && !previous.retry && ["failed", "refused"].includes(previous.outcome) &&
+    previous.failure === "child_not_started" && previous.endedAt && utc(previous.endedAt) <= utc(at) &&
+    d.parentHealthy === true && d.terminated === true && d.noDuplicate === true &&
+    d.approved === true && label(d.reference) && label(d.decidedBy) && label(d.reason) &&
+    utc(d.approvedAt) <= utc(previous.startedAt) && utc(at) < utc(d.expiresAt);
+}
+export function validRetries(rows) {
+  return rows.every((row, i) => row && !["unknown", "interrupted"].includes(row.outcome) &&
+    (!row.retry || retryAllowed(rows[i - 1], row, row.startedAt)));
+}
+
 export function trackAttempts(budget, start, plan, validate, limits = plan ? deadlines(plan) : {}) {
   let root;
   let pausedFiles;
@@ -247,7 +264,9 @@ export function trackAttempts(budget, start, plan, validate, limits = plan ? dea
   const attempts = [], byId = new Map(), pending = new Set();
   let committed = 0, lastAccepted = null;
   const elapsed = time.active;
+  let preserve = false;
   function event(row) {
+    if (preserve) fail("preserve_failed_dispatch");
     const resource = time.event(row, pending.size);
     if (resource) return { ...resource, ...time.view(attempts.length, committed) };
     const now = new Date().toISOString();
@@ -256,6 +275,7 @@ export function trackAttempts(budget, start, plan, validate, limits = plan ? dea
     if (row.event === "send") {
       if (found || !label(row.role) || typeof row.retry !== "boolean" || (!attempts.length && row.retry) ||
           !money(row.reserveYen) || !Number.isFinite(row.reserveSeconds) || row.reserveSeconds <= 0) fail("invalid_reservation");
+      if (row.retry && !retryAllowed(attempts.at(-1), row, now)) fail("retry_not_authorized");
       if (attempts.length >= budget.maxAgentInvocations) fail("calls");
       if (committed + row.reserveYen > budget.estimate.approvedAdditionalCostYen) fail("cost");
       if (!attempts.length && plan) {
@@ -266,7 +286,8 @@ export function trackAttempts(budget, start, plan, validate, limits = plan ? dea
       if (time.rules.maxTokens && (time.tokens === null || time.tokens >= time.rules.maxTokens || pending.size ||
           !Number.isSafeInteger(row.reserveTokens) || row.reserveTokens < 1 || time.tokens + row.reserveTokens > time.rules.maxTokens)) fail("tokens");
       committed += row.reserveYen;
-      attempts.push({ id: row.id, role: row.role, retry: row.retry, startedAt: now, reserveYen: row.reserveYen });
+      attempts.push({ id: row.id, role: row.role, retry: row.retry,
+        ...(row.retry ? { retryDecision: structuredClone(row.retryDecision) } : {}), startedAt: now, reserveYen: row.reserveYen });
       byId.set(row.id, attempts.at(-1));
       pending.add(row.id);
     } else if (row.event === "end") {
@@ -276,7 +297,14 @@ export function trackAttempts(budget, start, plan, validate, limits = plan ? dea
       Object.assign(found, { endedAt: now, outcome: row.outcome, agentId: row.agentId ?? null, costYen: row.costYen });
       committed += row.costYen - found.reserveYen;
       if (committed > budget.estimate.approvedAdditionalCostYen) fail("cost");
+      if (row.failure === "child_not_started" && ["failed", "refused"].includes(row.outcome) &&
+          (row.httpStatus === undefined || row.httpStatus === 404)) found.failure = row.failure;
       pending.delete(row.id);
+      if (["unknown", "interrupted"].includes(row.outcome) || row.httpStatus === 429 ||
+          (row.failure !== undefined && !found.failure) || (row.httpStatus !== undefined && !found.failure)) {
+        preserve = true;
+        fail("preserve_failed_dispatch");
+      }
     } else fail("unknown_event");
     time.mark();
     lastAccepted = elapsed();
@@ -290,7 +318,7 @@ export function trackAttempts(budget, start, plan, validate, limits = plan ? dea
   const canFinish = seconds => !time.waiting && seconds * 1000 <= time.remaining();
   const stopReason = () => time.stop() ?? (time.waiting ? "approval_pending" :
     time.rules.maxTokens && time.tokens === null ? "tokens_unknown" : null);
-  return { attempts, elapsed, event, canFinish, progress, time, unchanged, stopReason, bind: dir => { root = dir; }, get committed() { return committed; } };
+  return { attempts, elapsed, event, canFinish, progress, time, unchanged, stopReason: () => preserve ? "preserve_failed_dispatch" : stopReason(), bind: dir => { root = dir; }, get committed() { return committed; } };
 }
 
 function separated(rows, ticket) {
@@ -358,6 +386,7 @@ export function verifyAuditRun(plan, metadata, local, execution, ticket, run, tr
       ids.add(row.id);
       total += row.costYen;
     }
+    if (!validRetries(rows)) reasons.push("retry_not_authorized");
     if (total !== metadata.additional_cost_yen) reasons.push("parent_cost_mismatch");
     if (!separated(rows, ticket)) reasons.push("independence_unverified");
   }

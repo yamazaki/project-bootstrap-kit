@@ -95,6 +95,9 @@ function authorization(plan, request) {
       limitYen: 0, contractCovered: true, meteredBlocked: true, autoPurchaseBlocked: true },
     coordinatorId: "parent", approvalRef: "owner-record", independenceRef: "sessions", recognitionRef: "tool" };
 }
+const retryDecision = failedId => ({ failedId, parentHealthy: true, terminated: true, noDuplicate: true,
+  approved: true, reference: "prior authorization", decidedBy: "controller", reason: "verified child did not start",
+  approvedAt: new Date(Date.now() - 60000).toISOString(), expiresAt: new Date(Date.now() + 60000).toISOString() });
 const launch = id => ({ event: "send", id, role: "review", retry: false, reserveYen: 0, reserveSeconds: 2 });
 const end = id => ({ event: "end", id, agentId: "agent-" + id, outcome: "success", costYen: 0 });
 function runFixture(f, plan, request = preflight(plan), findings = []) {
@@ -1354,9 +1357,10 @@ try {
       const dir = path.join(remote,q.runId), dispatches = [];
       const dispatch = async (id, parentId, role, agentId, retry = false, outcome = "success") => {
         const event = { ...launch(id), parentId, role, retry };
+        if (retry) event.retryDecision = retryDecision("refusal");
         assert((await send(event)).accepted);
         dispatches.push({ id, parentId, role, retry, agentId, outcome, costYen: 0 });
-        return async () => assert((await send({ ...end(id), agentId, outcome })).accepted);
+        return async () => assert((await send({ ...end(id), agentId, outcome, ...(outcome === "refused" ? { failure: "child_not_started" } : {}) })).accepted);
       };
       let done;
       const deltaDigest = q.delta.deltaDigest;
@@ -1653,6 +1657,152 @@ try {
     fixtureGit(candidate, "checkout", "--orphan", "unrelated");
     commit();
     assert.equal(preview(make()).delta.reason, "unrelated_history");
+  });
+  await test("planned external-static: unchanged runtime evidence needs complete independent observations", async f => {
+    put(f.target, "src/caller.js", 'export { get } from "./api.js";');
+    put(f.target, "package-lock.json", "{}");
+    const { estimate } = (await setupRun(f)).auditBudget;
+    const receiver = () => f.make({ estimate, auditRole: "receive-static", capabilities: {} });
+    const old = receiver(), request = preflight(old);
+    const target = path.join(f.outputRoot, "clone");
+    fixtureGit(f.target, "clone", "-q", "--no-local", f.target, target);
+    const exec = f.make({ target, request, estimate: null, outputRoot: fs.mkdtempSync(path.join(f.outputRoot, "run-")) });
+    await installProvider(exec, "cloudflare", exec.integrity, f.fetch);
+    const { root, ticket, run } = runFixture(f, exec, request, [
+      { fingerprint: "F1", verdict: "needs_validation" },
+      { fingerprint: "F2", verdict: "needs_validation" },
+    ]);
+    put(root, "run-metadata.json", staticMetadata(exec, ticket, run));
+    const original = importCloudflare(old, root, old.integrity, run.integrity);
+    assert.equal(evaluate(old, { cloudflare: original, osv: evidenceResult(f, old, "osv") }).state, "BLOCKED");
+    const save = (name, data) => put(f.outputRoot, name, data);
+    save("old", old);
+    save("accepted", original);
+    save("base", { plan: "old", result: "accepted", runDigest: run.integrity });
+    assert.equal(inspectStatic(receiver(), "base").delta.reason, "no_verifiable_change");
+    const scope = { environment: "private", version: "build-1", owner: old.policy.owner,
+      resultDigest: original.integrity, sourceFingerprint: old.sourceFingerprint, distribution: "all tracked files",
+      findings: ["F1", "F2"].map(id => ({ id, runtimeOnly: true, path: "src/api.js", basis: "configuration",
+        conditions: [{ key: "access", expected: "private", availableAt: "test", requiredAt: "release" }] })) };
+    const runtime = { path: "scope", sha256: digest(readFile(save("scope", scope))) };
+    save("base", { plan: "old", result: "accepted", runDigest: run.integrity, runtime });
+    const regressionRun = { status: 0 };
+    const plan = receiver();
+    await installProvider(plan, "osv", plan.integrity, f.fetch);
+    const dir = fs.mkdtempSync(path.join(f.outputRoot, "osv-"));
+    put(dir, "osv.json", rawOsv(f.target));
+    put(dir, "osv-context.json", { planDigest: plan.integrity, network: plan.network, databaseAt: new Date().toISOString(),
+      exitCode: 0, inputs: plan.inputs, toolVersion: f.osv.version, toolDigest: f.osv.assets[0].sha256 });
+    const runs = { staticBase: "base", osv: importOsv(plan, dir, plan.integrity) };
+    const preview = inspectStatic(plan, "base");
+    assert.deepEqual(preview.reasons, ["supplement_required"]);
+    assert.deepEqual(preview.findingIds, ["F1", "F2"]);
+    assert.equal(evaluate(plan, runs).state, "BLOCKED");
+    const ref = (path, data) => ({ path, sha256: digest(readFile(save(path, data))) });
+    const { delta } = preview;
+    const limits = { seconds: 20, agentInvocations: 2, additionalCostYen: 0 };
+    function authorize(view, mode = "shared", cap = limits) {
+      return { mode, approved: true, reference: "private consent", purpose: "verify fixes", owner: plan.policy.owner,
+        previous: view.resources.previous, deltaDigest: view.delta.deltaDigest, approvedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3600000).toISOString(), limits: cap, estimate: cap };
+    }
+    const auth = authorize(preview);
+    save("budget", auth);
+    const inspectBudget = (p = plan, base = "base") => inspectStatic(p, base, undefined, [], new Date(), "budget");
+    const planned = inspectBudget();
+    assert.equal(planned.resources.canStart, true, JSON.stringify(planned));
+    const measured = (view, reviewer, at, supplement, findings, change = {}) => seal({
+      kind: "static-follow-up-v1", runId: "test-round", planDigest: view.planDigest ?? plan.integrity, original: original.integrity,
+      deltaDigest: view.delta.deltaDigest, authorization: view.resources.authorization, budget: view.resources.budget,
+      startedAt: at, completedAt: at, elapsedMs: 1, resources: { waitMs: 0, waits: [], tokens: null },
+      attempts: [{ id: "a", agentId: reviewer, outcome: "success", startedAt: at, endedAt: at, costYen: 0 }],
+      status: "complete", stopReason: null, reviewer, verification: supplement.verification.sha256,
+      regression: supplement.regression.sha256, findingIds: findings.map(f => f.id), ...change });
+    const common = { reviewer: "independent", completedAt: new Date().toISOString(), impact: "checked callers", independent: true };
+    const shared = { deltaDigest: delta.deltaDigest, affected: ["src/api.js", "src/caller.js"], passed: true };
+    const verification = { completeDistribution: true, runtimeOnly: true, ...common, ...shared, results: "checked both fixes", gaps: [], developer: "dev", receiver: "intake",
+      independence: ref("sessions", { deltaDigest: delta.deltaDigest, reviewer: common.reviewer, developer: "dev", receiver: "intake", basis: "separate session" }), usage: { seconds: 1, agentInvocations: 1, additionalCostYen: 0 },
+      resolutions: preview.findingIds.map(id => ({ id, resolved: true, path: "src/api.js", results: "checked settings",
+        observations: [ref(id, { id, key: "access", expected: "private", observed: "private", method: "read-only probe",
+          kind: "direct", collector: "ops", environment: scope.environment, version: scope.version,
+          sourceFingerprint: scope.sourceFingerprint, observedAt: common.completedAt,
+          expiresAt: new Date(Date.now()+60000).toISOString() })] })), newFindings: [] };
+    const regression = { ...shared, results: "node test.js exit " + regressionRun.status };
+    runs.supplement = "decision";
+    function prepare(changes = {}, tests = {}, override = {}) {
+      const supplement = { ...delta, ...common, noGaps: true, verification: ref("review", { ...verification, ...changes }),
+        regression: ref("tests", { ...regression, ...tests }) };
+      const measurement = measured(planned, common.reviewer, common.completedAt, supplement, changes.newFindings ?? []);
+      save("follow-up-" + original.integrity + ".json", { directory: "synthetic", runId: measurement.runId });
+      const keys = ["kind", "runId", "planDigest", "original", "deltaDigest", "authorization", "budget", "startedAt"];
+      save("synthetic/follow-up-ticket.json", seal(Object.fromEntries(keys.map(k => [k, measurement[k]]))));
+      save("synthetic/review.json", { ...verification, ...changes });
+      save("synthetic/tests.json", { ...regression, ...tests });
+      save("synthetic/follow-up-run.json", measurement);
+      supplement.run = { path: "synthetic/follow-up-run.json", runDigest: measurement.integrity };
+      save("decision", { supplement });
+      const { approvalDigest } = inspectStatic(plan, "base", "decision");
+      const statement = { digest: approvalDigest, owner: plan.policy.owner, accept: true,
+        reason: "checked originals", decidedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3600000).toISOString(), ...override };
+      save("decision", { supplement, approval: { ...statement, confirmation: ref("owner", statement) } });
+      return evaluate(plan, runs);
+    }
+    const [one, two] = verification.resolutions;
+    const initial = evaluate(plan, { ...runs, supplement: undefined });
+    assert.equal(initial.stages.testAuthorization, "blocked");
+    const testPermission = ref("permission", { owner: plan.policy.owner, planDigest: plan.integrity, scopeDigest: runtime.sha256,
+      isolated: true, ownerOnly: true, syntheticOnly: true, rollback: "remove version", reference: "owner record",
+      approvedAt: plan.createdAt, expiresAt: new Date(Date.now()+60000).toISOString() });
+    save("base", { plan: "old", result: "accepted", runDigest: run.integrity, runtime, testPermission });
+    const authorized = evaluate(plan, { ...runs, supplement: undefined });
+    assert.equal(authorized.stages.testAuthorization, "owner_only_synthetic", JSON.stringify(authorized));
+    assert.equal(authorized.state, "BLOCKED");
+    assert.equal(prepare({ resolutions: [one] }).state, "BLOCKED");
+    assert.deepEqual(inspectStatic(plan, "base", "decision").remaining, ["F2"]);
+    assert.equal(prepare({ resolutions: [one, one] }).state, "BLOCKED");
+    assert.equal(prepare({ runtimeOnly: false }).state, "BLOCKED");
+    assert.equal(prepare({ resolutions: [one, { ...two, observations: [] }] }).state, "BLOCKED");
+    const obs = json(path.join(f.outputRoot, "F2"));
+    for (const bad of [{ environment: "other" }, { version: "wrong" }, { kind: "inferred" },
+      { collector: common.reviewer }, { expiresAt: common.completedAt }]) {
+      const observations = [ref("other", { ...obs, ...bad })];
+      assert.equal(prepare({ resolutions: [one, { ...two, observations }] }).state, "BLOCKED");
+    }
+    const ready = prepare();
+    assert.equal(ready.state, "READY", JSON.stringify(ready));
+    assert.equal(ready.stages.publishAuthorized, false);
+    assert.equal(evaluate(plan, { ...runs, osv: seal({ ...runs.osv, reusedFromPlan: old.integrity }) }).state, "BLOCKED");
+    save("F2", {});
+    assert.equal(evaluate(plan, runs).state, "BLOCKED");
+    assert.deepEqual(json(path.join(f.outputRoot, "accepted")), original);
+    fs.unlinkSync(path.join(f.target, "src/caller.js"));
+    put(f.target,"src/output.js","generated");
+    const inventory = receiver().followUpEligibility;
+    assert.deepEqual(inventory.missing, ["src/caller.js"]);
+    assert.deepEqual(inventory.candidateOnly, ["src/output.js"]);
+    fixtureGit(f.target,"add","-A");
+    assert.equal(receiver().followUpEligibility.reason, "resolve_index_changes");
+  });
+  await test("retry requires prior permission, definite child failure and remaining reservations", async f => {
+    const plan = await setupRun(f), request = preflight(plan);
+    const begin = () => startAudit(plan, plan.integrity, plan.sourceIdentity.commit, request, authorization(plan, request));
+    const first = begin();
+    first.event(launch("failed"));
+    first.event({ ...end("failed"), outcome: "failed", httpStatus: 404, failure: "child_not_started" });
+    const retry = { ...launch("second"), retry: true, retryDecision: retryDecision("failed") };
+    for (const change of [{ approved: false }, { parentHealthy: false }, { terminated: false }, { failedId: "wrong" }])
+      assert.throws(() => first.event({ ...retry, retryDecision: { ...retry.retryDecision, ...change } }), /retry_not_authorized/);
+    for (const change of [{ reserveSeconds: 9999 }, { reserveYen: 1 }]) assert.throws(() => first.event({ ...retry, ...change }));
+    first.event(retry);
+    first.event(end("second"));
+    assert.equal(first.tracker.attempts.length, 2);
+    for (const httpStatus of [404, 429]) {
+      const session = begin();
+      session.event(launch("failed"));
+      assert.throws(() => session.event({ ...end("failed"), outcome: "unknown", httpStatus }), /preserve/);
+      assert.throws(() => session.event(retry), /preserve/);
+    }
   });
   await test("planned external-static: accepted baseline plus independent fix review reaches READY only for the bound release", async f => {
     put(f.target, "src/caller.js", 'export { get } from "./api.js";');

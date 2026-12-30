@@ -4,6 +4,12 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.37.0 同一候補への運用証跡追加
+
+development の通常の state scan・plan で docs/SECURITY_ASSURANCE.md と利用面ごとの security-gate の SKILL.md、references/commands.md、scripts の security-lib.mjs、audit-run.mjs、external-followup.mjs を確認し、一緒に apply・再 scan する。旧版からは途中の追加モジュールも含める。state がない場合は固有変更を残し手動統合する。profile 追加不要。復旧は配布物、state、baseline を同時に戻し、監査原本・台帳・予約を保全する。旧版で新証跡を再解釈しない。
+
+既存案件では監査済みのコピー内を更新しない。更新済み受領ツールから保存された同じ全体候補を target として再計画する。元の正式取込、全原本、親計測、別送値、承認、履歴、期限、方針、ツールと完全な Git 明細が検証できる場合だけ commands.md の Runtime evidence for unchanged candidates を使う。計測だけで許可根拠のない旧再送、未完走、抜粋や由来不明の出力を事後補記で救済しない。元資料を回復できない場合は完全な候補で再監査する。変更がある場合は従来の差分補完を先に診断する。
+
 ## v0.36.0 差分補完の外部委託
 
 development の通常の state scan・plan で各利用面の security-gate/SKILL.md、references/commands.md、scripts 配下の security-gate.mjs・security-lib.mjs・audit-run.mjs・resource-control.mjs と新規 external-followup.mjs、共通の docs/SECURITY_ASSURANCE.md を一緒に確認し、apply・再 scan。state がなければ固有編集を保って手動統合する。旧版からまとめて更新する場合は resource-control.mjs 等の既存の依存ファイルも含める。profile 追加は不要。旧版へ戻す場合は配布物、state、baseline を一緒に復旧し、外部予約と履歴を保全する。旧版で外部受領した履歴の継続や予約のやり直しはできない。

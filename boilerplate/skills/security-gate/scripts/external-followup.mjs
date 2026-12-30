@@ -5,7 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { canonical, checkSeal, digest, fail, gitHead, inside, inspectStatic, json, loadPolicy,
   privateArchive, readFile, relative, requireApproval, safePath, seal, snapshot, writeExclusive } from "./security-lib.mjs";
-import { listen, trackAttempts } from "./audit-run.mjs";
+import { listen, trackAttempts, validRetries } from "./audit-run.mjs";
 import { externalBudgetIssue, planDeadline, spendingCheck, timeWindow, verifiedWait } from "./resource-control.mjs";
 
 const hash = x => typeof x === "string" && /^[a-f0-9]{64}$/u.test(x);
@@ -169,7 +169,7 @@ function evidence(request, run, source) {
   const { attempts, files } = run;
   const start = Date.parse(run.startedAt), end = Date.parse(run.completedAt);
   ensure(run.resources.waitMs === 0, "external_wait_disallowed");
-  ensure(Array.isArray(attempts) && attempts.length >= 2 && attempts.length <= budget.maxAgentInvocations &&
+  ensure(Array.isArray(attempts) && validRetries(attempts) && attempts.length >= 2 && attempts.length <= budget.maxAgentInvocations &&
     Number.isFinite(run.elapsedMs) && run.elapsedMs >= 0 && start <= end && end < request.expires &&
     Math.abs(end - start - run.elapsedMs) <= 1000 && Math.max(end - start, run.elapsedMs) <= budget.maxSeconds * 1000 &&
     verifiedWait(run, start, budget, fail) === 0 && !run.resources.waits.length, "invalid_external_time");
@@ -219,7 +219,7 @@ function evidence(request, run, source) {
   const remaining = new Set(findingIds), ids = new Set(findingIds);
   ensure(Array.isArray(review.resolutions) && Array.isArray(review.newFindings), "invalid_external_inventory");
   for (const row of review.resolutions) ensure(remaining.delete(row.id) && text(row.results) &&
-    typeof row.resolved === "boolean" && delta.files.some(f => f.path === row.path), "invalid_external_resolution");
+    typeof row.resolved === "boolean" && (delta.state === "runtime" ? review.affected.includes(row.path) : delta.files.some(f => f.path === row.path)), "invalid_external_resolution");
   ensure(!remaining.size, "missing_external_resolution");
   for (const row of review.newFindings) {
     ensure(text(row.id) && !ids.has(row.id) && text(row.severity) && review.affected.includes(row.path) &&
@@ -227,6 +227,8 @@ function evidence(request, run, source) {
     ids.add(row.id);
     proof(row.evidence);
   }
+  if (delta.state === "runtime") for (const row of review.resolutions)
+    for (const ref of row.observations ?? []) proof(ref);
   for (const row of review.outputs ?? []) proof(row.evidence);
   ensure(Object.keys(files).length === expected.size && Object.keys(files).every(n => expected.has(n) && text(files[n])),
     "unexpected_external_file");

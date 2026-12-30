@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { controls, deadlines, planDeadline, timeWindow, verifiedWait, validateResources } from "./resource-control.mjs";
-import { contentNames, verifyAuditRun } from "./audit-run.mjs";
+import { contentNames, validRetries, verifyAuditRun } from "./audit-run.mjs";
 
 export const ROLES = Object.freeze({
   cloudflare: { role: "code-audit", profile: "security-audit-cloudflare", adapter: "cloudflare-audit-adapter" },
@@ -294,6 +294,8 @@ export function createPlan({ target, surface, trigger, scopes = ["."], outputRoo
     next: !estimate ? "For code audits supply --estimate, review the new plan and obtain authorization before starting." :
       "Review profiles, source/scope, install destinations, network, budget and output. Ask for install-and-audit approval if not already authorized. Mantis is explicit-request-only.",
   };
+  if (auditRole === "receive-static" && scopes.length === 1 && scopes[0] === ".")
+    plan.followUpEligibility = deploymentInventory(plan, source.entries);
   // Keep large plans readable by the existing bounded JSON reader.
   const detailed = seal({ ...plan, sourceEntries: source.entries });
   return Buffer.byteLength(JSON.stringify(detailed, null, 2)) < 16 * 1024 * 1024 ? detailed : seal(plan);
@@ -409,6 +411,15 @@ function assessCoverage(plan, result, decisions, now, blocked, review, archive) 
 export function evaluate(plan, runs, now = new Date(), decisions = runs.decisions ?? [], receipt) {
   validatePlan(plan, undefined, now);
   const report = assessEvidence(plan, runs, now, decisions, receipt);
+  if (plan.auditRole === "receive-static") {
+    const consider = report.staticAudit?.testReadyForReview && report.blocked.length > 0 &&
+      report.blocked.every(r => ["static: supplement_required", "static: runtime_evidence_required"].includes(r)) &&
+      !report.review.length && !(plan.policy.evidenceStages ?? []).some(r => ["planning", "test"].includes(r.requiredAt));
+    report.stages = {
+      isolatedTest: consider ? "consider_isolation_and_rollback" : "review_prerequisites",
+      testAuthorization: consider && report.staticAudit.testPermission ? "owner_only_synthetic" : "blocked",
+      realData: "separate_owner_permission_required", release: report.state, publishAuthorized: false };
+  }
   const code = ["accepted", "pending_validation"].includes(report.cloudflareStatus) ? runs.cloudflare : null;
   const external = report.staticAudit ?? report.externalAudit;
   const satisfied = external?.state === "satisfied";
@@ -448,7 +459,7 @@ export function evaluate(plan, runs, now = new Date(), decisions = runs.decision
   if (report.blocked.some(r => r.startsWith("cloudflare:") && code)) actions.push({ owner: "developer", action: "resolve_code_blockers" });
   return { ...report, actions, assessment: {
     progress, handoffIssues, audit: report.staticAudit ? (satisfied ? "static_satisfied" : "static_blocked") : external ? (satisfied ? "external_satisfied" : "external_blocked") : report.cloudflareStatus, coverage: report.coverage, needsValidation: unresolved,
-    runtimeValidation: "unknown", evidence: reasonCounts(report.blocked),
+    runtimeValidation: report.staticAudit?.runtime ? (satisfied ? "verified" : "pending") : "unknown", evidence: reasonCounts(report.blocked),
     environment: { role: plan.auditRole ?? "combined", independentAgents: plan.capabilities?.independentAgents === true,
       skillRecognized: plan.capabilities?.skillRecognized === true, sandbox: plan.capabilities?.sandbox === true },
     budgetIssues, usage: code?.usage ?? report.staticAudit?.usage ?? null,
@@ -489,6 +500,8 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
       coverage = Object.fromEntries(fields.map((key) => [key, receipt.coverage[key]]));
     }
   }
+  if (plan.trigger === "release" && plan.followUpEligibility && !staticAudit && !externalAudit &&
+      !deploymentInventory(plan, plan.sourceEntries).eligible) blocked.push("static: verify_distribution_inventory");
   if (plan.trigger === "release" && (plan.scopes.length !== 1 || plan.scopes[0] !== ".")) blocked.push("Release requires a full-target baseline; a scoped audit alone cannot pass this gate.");
   for (const id of Object.keys(ROLES)) {
     const result = runs[id];
@@ -498,7 +511,7 @@ function assessEvidence(plan, runs, now, decisions, receipt, redactFindings = fa
     if (!result) { blocked.push(`${id}: not_run`); continue; }
     try { checkSeal(result); } catch { blocked.push(`${id}: invalid result`); continue; }
     if (result.kind !== "security-result" || result.schemaVersion !== 1 || result.provider !== id || result.planDigest !== plan.integrity || result.sourceFingerprint !== plan.sourceFingerprint || result.state !== "complete") { blocked.push(`${id}: incomplete or mismatched result`); continue; }
-    if (id === "osv" && runs.origin && (result.reusedFromPlan ||
+    if (id === "osv" && (runs.origin || staticAudit?.runtime) && (result.reusedFromPlan ||
         (plan.network === "offline" && plan.inputs.length && (!plan.database || plan.database.acquiredAt !== result.databaseAt))))
       blocked.push("osv: new scan required");
     const maxAge = id === "osv" ? plan.policy.dependencyMaxAgeHours : plan.policy.baselineMaxAgeHours;
@@ -958,6 +971,8 @@ export function includeExternal(gate, plan, materials, now = new Date()) {
       gate.blocked.push(...[...issues].map(reason => "external: " + reason));
       gate.actions.push({ owner: "developer", action: "review_external_material", binding: item.binding });
       gate.state = gate.assessment.progress.overall = "BLOCKED";
+      if (gate.stages) Object.assign(gate.stages, { release: "BLOCKED", testAuthorization: "blocked",
+        isolatedTest: "review_prerequisites" });
     }
   }
   return gate;
@@ -1418,6 +1433,7 @@ function staticBaseline(plan, base, file, decisions, now, move) {
   const execution = read("source-identity.json");
   const seconds = verifyAuditRun(old, metadata, requestFor(old), execution, ticket,
     run, base.runDigest, root, reasons);
+  if (reasons.includes("retry_not_authorized")) fail("retry_not_authorized");
   const findings = read("findings.json").map(row => ({ id: row.fingerprint, verdict: row.verdict,
     severity: row.verdict === "confirmed" ? row.severity.overall_severity : null }));
   if (execution.independentAgents !== true || execution.skillRecognized !== true ||
@@ -1467,6 +1483,36 @@ function assessStatic(plan, baseName, supplement, decisions, now, inspect, reque
     if (now.getTime() >= expires || Date.parse(result.completedAt) > Date.parse(plan.createdAt)) return stop("stale_baseline");
     const review = { commit: old.sourceIdentity.commit, files: old.sourceEntries, owner: plan.policy.owner, completedAt: result.completedAt };
     const expected = followUpTree(plan, old, { ...base, reportDigest: result.reportDigest }, proof);
+    const runtime = Object.hasOwn(base, "runtime");
+    let scope;
+    if (runtime) {
+      out.remaining = result.findings.filter(f => f.verdict !== "rejected").map(f => f.id);
+      out.missingConditions = [];
+      out.action = "verify_all_runtime_conditions_and_obtain_independent_review";
+      if (expected.reason !== "no_verifiable_change" || old.sourceIdentity.commit !== plan.sourceIdentity.commit ||
+          old.sourceFingerprint !== plan.sourceFingerprint || !deploymentInventory(plan, old.sourceEntries).eligible)
+        return stop(expected.reason === "no_verifiable_change" ? "runtime_inventory_mismatch" : expected.reason ?? "use_change_review");
+      failure = "invalid_runtime_scope";
+      if (!proof(base.runtime)) return stop(failure);
+      scope = json(file(base.runtime.path));
+      if (!runtimeScope(plan, old, result, scope)) return stop(failure);
+      Object.assign(expected, { state: "runtime", files: [], commit: old.sourceIdentity.commit,
+        reportDigest: result.reportDigest, sourceFingerprint: old.sourceFingerprint,
+        deltaDigest: digest(["runtime-v1", base.runtime.sha256, result.runDigest]) });
+      delete expected.reason;
+      out.runtime = true;
+      out.unresolved = out.remaining.length;
+      out.testReadyForReview = scope.findings.every(f => f.conditions.every(c =>
+        ["real-data", "release"].includes(c.requiredAt) && ["planning", "test"].includes(c.availableAt)));
+      if (base.testPermission && proof(base.testPermission)) {
+        const permit = json(file(base.testPermission.path));
+        out.testPermission = permit.owner === plan.policy.owner && permit.planDigest === plan.integrity &&
+          permit.scopeDigest === base.runtime.sha256 && permit.isolated === true && permit.ownerOnly === true &&
+          permit.syntheticOnly === true && documented(permit.rollback) && documented(permit.reference) &&
+          Date.parse(plan.createdAt) <= Date.parse(permit.approvedAt) && Date.parse(permit.approvedAt) <= now.getTime() &&
+          now.getTime() < Date.parse(permit.expiresAt) && Date.parse(permit.expiresAt) <= expires;
+      }
+    }
     if (inspect) {
       out.delta = expected;
       if (!expected.files) out.action = expected.state === "recover" ? "restore_history_or_clean_candidate_and_reinspect" : "obtain_full_audit";
@@ -1485,6 +1531,7 @@ function assessStatic(plan, baseName, supplement, decisions, now, inspect, reque
           cumulative: { ...ledger.cumulative }, expiresAt: ledger.expiresAt }) };
       }
     }
+    if (runtime && ledger.findingIds.length) out.reasons.push("additional_findings_require_review");
     if (inspect) {
       out.resources = ledger;
       out.resources.crossCheckout = old.target !== plan.target;
@@ -1517,6 +1564,7 @@ function assessStatic(plan, baseName, supplement, decisions, now, inspect, reque
     const affected = new Set(check.affected);
     if (affected.size <= changed.size || expected.files.some(f => !affected.has(f.path))) return stop("impact");
     const remaining = new Set(ids);
+    if (runtime && ledger.findingIds.length) return out;
     if (!Array.isArray(check.resolutions) || !Array.isArray(check.newFindings)) return stop("finding_inventory");
     failure = "budget_or_measurement";
     const { record, actual } = consume(delta.run, true);
@@ -1530,7 +1578,14 @@ function assessStatic(plan, baseName, supplement, decisions, now, inspect, reque
     if (inspect) Object.assign(ledger, { canStart: false, action: "review_measured_result", actual, budget: record.budget,
       totalMs: record.elapsedMs, waitMs: record.resources.waitMs, tokens: record.resources.tokens ?? null,
       authorization: record.authorization, available: allowance(plan, ledger.original, ledger.cumulative) });
-    for (const row of check.resolutions) {
+    if (runtime) {
+      failure = "invalid_runtime_observation";
+      if (!proof(base.runtime)) return stop("invalid_runtime_scope");
+      const issue = runtimePending(scope, check, proof, file, result, now, out);
+      if (issue) return stop(issue);
+      remaining.clear();
+      delete out.action;
+    } else for (const row of check.resolutions) {
       if (!remaining.delete(row.id) || row.resolved !== true || !documented(row.results) ||
           !changed.has(row.path)) return stop("unresolved_finding");
     }
@@ -1561,6 +1616,7 @@ function assessStatic(plan, baseName, supplement, decisions, now, inspect, reque
     if (inspect && error.message?.startsWith("restore_original:")) out.missingOrChanged = error.message.slice(17);
     if (["restore_original_inventory", "incompatible_policy_or_tools", "original_budget_exceeded"].includes(error.message))
       return stop(error.message);
+    if (error.message === "retry_not_authorized") return stop(error.message);
     if (inspect && failure === "invalid_original") out.action = "restore_original_or_verify_with_relocate_static";
     if (["unsafe_archive", "invalid_archive_chain", "confirm_latest_relocation", "confirm_archive_authority_and_head",
       "wrong_original_request", "changed_original_copies"].includes(error.message)) return stop(error.message);
@@ -1571,6 +1627,89 @@ function assessStatic(plan, baseName, supplement, decisions, now, inspect, reque
 // Execution limits can change prospectively. Never reinterpret the original ticket.
 function securityBoundary({ auditResources, codeAuditMaxSeconds, maxSeconds, maxAgentInvocations, maxAdditionalCostYen, ...rest }) {
   return digest(rest);
+}
+
+// A clean index alone says nothing about files omitted from a deployment copy.
+export function deploymentInventory(plan, entries) {
+  const report = { eligible: false, missing: [], changed: [], modeChanged: [], candidateOnly: [],
+    action: "prepare_full_clean_checkout_and_commit_all_distribution_inputs_before_audit" };
+  const commit = plan.sourceIdentity.commit;
+  if (!entries) return { ...report, reason: "restore_original_inventory" };
+  if (!commit) return { ...report, reason: "missing_commit" };
+  try {
+    const tree = committedFiles(plan.target, commit);
+    const local = new Map(entries.map(row => [row.path, row]));
+    for (const [name, entry] of tree) {
+      const item = local.get(name);
+      if (!item) report.missing.push(name);
+      else {
+        if (entry.hash !== item.hash) report.changed.push(name);
+        if ((entry.mode === "100755") !== !!(item.mode & 0o100)) report.modeChanged.push(name);
+      }
+    }
+    report.candidateOnly = entries.filter(row => !tree.has(row.path)).map(row => row.path);
+    report.generated = report.candidateOnly.filter(name => plan.policy.diagnosticPaths?.[name] === "generated");
+    const index = spawnSync("git", ["diff-index", "--cached", "--quiet", commit, "--"], {
+      cwd: plan.target, timeout: 10000, env: { PATH: process.env.PATH, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" } });
+    if (index.status !== 0) return { ...report, reason: "resolve_index_changes" };
+    if (report.missing.length || report.changed.length || report.modeChanged.length || report.candidateOnly.length)
+      return { ...report, reason: "inventory_mismatch_or_unknown_output" };
+    return { ...report, eligible: true, action: "confirm_complete_distribution_and_permissions" };
+  } catch { return { ...report, reason: "restore_history" }; }
+}
+
+function runtimeScope(plan, old, result, scope) {
+  const ids = new Set(result.findings.filter(f => f.verdict !== "rejected").map(f => f.id));
+  if (digest(plan.inputs) !== digest(old.inputs) || digest(plan.inputHashes) !== digest(old.inputHashes) ||
+      !ids.size || result.findings.some(f => !["needs_validation", "rejected"].includes(f.verdict)) ||
+      !documented(scope.environment) || !documented(scope.version) || !documented(scope.distribution) ||
+      scope.owner !== plan.policy.owner || scope.resultDigest !== result.integrity ||
+      scope.sourceFingerprint !== old.sourceFingerprint || !Array.isArray(scope.findings)) return false;
+  const paths = new Set(old.sourceEntries.map(e => e.path));
+  return scope.findings.every(f => ids.delete(f.id) && f.runtimeOnly === true && documented(f.basis) &&
+    paths.has(f.path) && Array.isArray(f.conditions) && f.conditions.length &&
+    new Set(f.conditions.map(c => c.key)).size === f.conditions.length &&
+    f.conditions.every(c => {
+      const stages = ["planning", "test", "real-data", "release"];
+      const first = stages.indexOf(c.availableAt);
+      return documented(c.key) && documented(c.expected) && first >= 0 && first <= stages.indexOf(c.requiredAt);
+    })) && !ids.size;
+}
+
+function runtimePending(scope, check, proof, file, result, now, out) {
+  const pending = new Map(scope.findings.map(f => [f.id, f]));
+  const seen = new Set();
+  const used = new Set();
+  const roles = [scope.owner, check.reviewer, check.developer, check.receiver].map(x => x.trim().toLowerCase());
+  out.remaining = [...pending.keys()];
+  if (check.completeDistribution !== true || check.runtimeOnly !== true || check.newFindings.length ||
+      roles[0] === roles[2] || roles[0] === roles[3]) return "runtime_scope_unverified";
+  for (const row of check.resolutions) {
+    const item = pending.get(row.id);
+    if (seen.has(row.id) || !item || item.path !== row.path || !check.affected.includes(row.path) || !documented(row.results) ||
+        !Array.isArray(row.observations)) return "invalid_runtime_resolution";
+    seen.add(row.id);
+    const conditions = new Map(item.conditions.map(c => [c.key, c.expected]));
+    for (const ref of row.observations) {
+      if (!proof(ref) || used.has(ref.sha256)) return "duplicate_or_changed_observation";
+      used.add(ref.sha256);
+      const obs = json(file(ref.path));
+      if (obs.id !== row.id || !conditions.has(obs.key) || obs.expected !== conditions.get(obs.key) ||
+          obs.observed !== obs.expected || obs.kind !== "direct" || !documented(obs.method) ||
+          !documented(obs.collector) || roles.slice(0, 2).includes(obs.collector.trim().toLowerCase()) ||
+          obs.environment !== scope.environment || obs.version !== scope.version ||
+          obs.sourceFingerprint !== scope.sourceFingerprint ||
+          !(Date.parse(result.completedAt) <= Date.parse(obs.observedAt) &&
+            Date.parse(obs.observedAt) <= Date.parse(check.completedAt) && now.getTime() < Date.parse(obs.expiresAt)))
+        return "invalid_runtime_observation";
+      conditions.delete(obs.key);
+    }
+    if (row.resolved === true && !conditions.size) pending.delete(row.id);
+    else out.missingConditions.push({ id: row.id, keys: [...conditions.keys()] });
+    out.remaining = [...pending.keys()];
+  }
+  out.unresolved = pending.size;
+  return pending.size ? "runtime_evidence_required" : null;
 }
 
 function followUpTree(plan, old, base, proof) {
@@ -1718,7 +1857,7 @@ function followUpLedger(plan, base, file, result, old, callLimit, expires, expec
         record.status !== "complete" || record.stopReason !== null || record.original !== result.integrity ||
         !(ledger.after <= start && start <= end && end <= now.getTime() && end <= Date.parse(auth.expiresAt)) ||
         !Number.isFinite(record.elapsedMs) || record.elapsedMs < 0 || Math.abs(end - start - record.elapsedMs) > 1000 ||
-        !Array.isArray(attempts) || !attempts.length || !Array.isArray(record.findingIds) ||
+        !Array.isArray(attempts) || !attempts.length || !validRetries(attempts) || !Array.isArray(record.findingIds) ||
         !record.findingIds.every(documented)) fail("invalid_history");
     const historical = latest ? plan : json(file(ref.plan));
     checkSeal(historical);
@@ -1731,6 +1870,16 @@ function followUpLedger(plan, base, file, result, old, callLimit, expires, expec
         digest(historical.auditBudget) !== digest(auditBudget(historical.policy, historical.scopes,
           historical.auditBudget.fileCount, historical.auditBudget.estimate))) fail("invalid_history_plan");
     verifyExternalRound(reserved, ticket, record, historical, file, now);
+    if (!latest) {
+      const priorReview = json(file(reserved.directory + "/review.json"));
+      if (priorReview.runtimeOnly === true) {
+        const binding = staticBinding(old, result, historical, record.relocation);
+        if (digest([binding, digest(["runtime-v1", base.runtime?.sha256, result.runDigest])]) !== record.deltaDigest)
+          fail("changed_runtime_scope");
+        for (const row of priorReview.resolutions) for (const ref of row.observations)
+          if (digest(readFile(file(ref.path))) !== ref.sha256) fail("changed_runtime_history");
+      }
+    }
     const prior = relocation?.records.findLast(r => r.rounds <= ledger.rounds);
     if (record.relocation !== prior?.integrity || ticket.relocation !== record.relocation) fail("wrong_round_archive");
     if (relocation && !latest) {

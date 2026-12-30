@@ -46,3 +46,7 @@ security-gate/references/commands.md の「Delegated follow-up with a separate c
 別経路で確認する値は依頼票 integrity と実行側 runDigest。履歴へ追加するのは受領側 run.runDigest。measurement_received 後も inspection.reasons を読み、未解決なら次回の履歴へ回す。正式な gate で今回の承認と依存検査まで確認する。監視が障害時に通過する場合、プラットフォームの全派遣を確認できない場合、署名・予算・予約を信頼できない場合は実行しない。
 
 v0.36.0 では外部委託の予約前に署名付き qualification を確認する。発行可否は inspect-static の resources.canStart と action で判別する。qualification_unverified は監視者の確認不足、external_max_tokens_unsupported は上限付き親子派遣の未対応を示す。通信断後は lookup-followup の receipt_verified を履歴照合にのみ利用し、receipt_unknown と receipt_mismatch は未精算のまま保留する。詳細は commands.md の Recover a lost import response を参照する。
+
+## 同一候補と再試行
+
+commands.md の Runtime evidence for unchanged candidates を参照。通常の no_verifiable_change は維持。明示した runtime のみ別判定し、同じ親計測、外部署名、予約、累積予算、本人判断を利用する。配備対応、観測者本人性、承認原本の真正性は別経路で確認。許可根拠のない旧再送は追認不可。
