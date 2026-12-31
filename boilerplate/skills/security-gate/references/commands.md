@@ -727,6 +727,17 @@ node "$CLI" inspect-external --plan new.json --previous-plan first.json --previo
 
 Append the same --external-refresh refresh.json to diagnose and gate above. Renew all scope decisions independently. Confirm the owner record through a trusted channel. Digests cannot establish identity or semantic equivalence. Preserve the refresh, its confirmation and reconciliation.refreshDigest for each round. Only inspection can classify runtime duplicates. Even with rowsVerified, supplement, runtimeMatched and runtimeOnly true, the gate stays BLOCKED for outstanding observations. Obtain separate permission before any test or release.
 
+## Limited testing after retrospective receipt
+
+From v0.39.0 the project may conduct a narrowly scoped evidence collection test after an independent safety assessment and explicit owner authorization under all eight conditions in docs/SECURITY_ASSURANCE.md. This applies even when inspect-external reports candidate.material=accepted, candidate.supplement=true, candidate.runtimeMatched=true, candidate.rowsVerified=false, runtimeOnly=false, gate.state=BLOCKED and externalTest=not_granted together. The last field describes the kit's lack of a grant. runtimeOnly is advisory. No exit code, boolean or allowlist of blocker strings establishes safety.
+
+1. Repeat the inspection above with every applicable receipt and current decisions. Check gate.blocked, gate.review, gate.externalMaterials, candidate.reasons, actions, duration, missingEvidence and reconciliation against trusted originals. Verify authenticity, independence, required phases, coverage, target, delta and regression, current dependencies, decisions and deadlines.
+2. Match unresolvedIds and any pendingCoverageFindingIds to the original findings and ledger. Match every unverifiedRows index and rowDigest to the review and refresh. Account for each obligation within a row. unverified and refresh_rows may hide missing proof. findings, unresolved_finding and pending_validation_coverage alone do not identify the cause. Inspect the evidence for every item and the impact on the proposed test.
+3. Use the existing project runbook and approval records. Specify scope, timing, safeguards, entry and exit criteria. Obtain all available safety prerequisites first. Verify that unused features are inaccessible. Define how to observe runtime-only behavior and when to abort. Verify dedicated isolation, synthetic inputs, restricted access, resource and cost limits, monitoring, stop and teardown. The owner must understand the purpose, exact target, scope and residual risks and explicitly authorize this test. Timing approval alone is insufficient.
+4. Stop on any missing condition, stale evidence, mismatch, unclassified item, unknown impact, permission boundary or cost. Stop, preserve evidence and clean up if a condition fails during the test. Record actual results and outstanding work. Keep BLOCKED and both false values unchanged until normal reassessment. Never count pending steps as complete or transfer permission to deployment, real data, ongoing use or release.
+
+This does not relax audit sandbox rules or change receive-static. Do not edit frozen targets to adopt this procedure. Apply the reviewed policy externally as described in UPGRADE_GUIDE.md.
+
 ## Runtime evidence for unchanged candidates
 
 Use the existing [planned static follow-up](#planned-static-follow-up) commands, approvals, history and private evidence format with the following changes. Do not use retrospective intake for a requested audit.

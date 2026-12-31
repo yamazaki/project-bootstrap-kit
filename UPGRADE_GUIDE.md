@@ -4,6 +4,16 @@
 
 `project-bootstrap-kit` の更新を、既存プロジェクトへ取り込む際の判断材料と手順を記録する。
 
+## v0.39.0 監査判定と事後受領後の限定試験
+
+従来未規定だった限定試験の実施条件を追加する運用契約の変更。判定プログラム、入出力、監査基準、公開条件の変更はない。採用前の試験を遡って承認しない。
+
+**v0.38.0 の固定候補**　候補の外で正規の v0.39.0 配布版を確認し、boilerplate/docs/SECURITY_ASSURANCE.md の限定試験の節と security-gate の手順を一緒に参照する。責任者が既存の運用記録に適用版・対象・採用範囲を記す。より厳しい既存制限を維持し、矛盾があれば実施前に解消する。規約の採用だけで試験を承認したことにはならない。
+
+候補内のコード・文書・方針・ツール・原本を変更せず、v0.38.0 の inspect-external で全資料を再照合する。対象、明細、方針、固定ツールが一致し、原本・独立性・差分補完・回帰証跡、現行の依存検査、必要な判断と期限が有効なら既存証跡を再利用できる。この外部採用だけを理由とするプログラム更新や全面再監査は不要。不足・失効・不一致なら停止し、所定の再検査や差分・全体の再評価を行う。結果と残件も候補外に保全する。
+
+**通常の文書更新**　development の state scan・plan で docs/SECURITY_ASSURANCE.md、docs/DEVELOPMENT_GUIDELINE.md、各利用面の security-gate/SKILL.md と references/commands.md を確認して apply・再 scan する。state がなければ固有差分を保ち手動統合する。追加 profile 不要。監査対象内の更新は差分として再評価する。復旧は証跡を残して配布物・state・baseline を一緒に戻す。外部採用の撤回時は既存記録に残し、この経路での試験を止める。
+
 ## v0.38.0 事後受領資料の移転と追補
 
 development の state scan・plan で docs/SECURITY_ASSURANCE.md と各利用面の security-gate の SKILL.md、references/commands.md、scripts/security-gate.mjs、scripts/security-lib.mjs を確認し、まとめて apply・再 scan する。旧版からの途中の追加ファイルも含める。state がなければ固有差分を保ち手動統合する。profile 追加不要。復旧は原本・追補を保全し、配布物・state・baseline を同時に戻す。
